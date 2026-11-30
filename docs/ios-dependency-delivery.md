@@ -194,7 +194,9 @@ Any `@sentry/react-native` bump:
    `enableJsHangTracking: true` which we pin to `false`): no impact; it is
    stripped at `wrapper.js:158` together with `enableJsHangTracking`. The trace
    sync fix (7107) auto-syncs JS trace ID to native SDKs before first navigation —
-   with our `tracesSampleRate: 0` no traces are created, so this is a no-op.
+   `src/sentryInit.ts` sets no `tracesSampleRate`, so tracing is off and no spans
+   are sent; at most native events now share the JS propagation trace ID (a random
+   correlation ID, not user data). No pin needed.
    Edit this line for clean versions; add an entry only when a version changes
    a pin, an anchor, or a behaviour.
 
@@ -224,9 +226,10 @@ sentry-cocoa 9.36.0.
     (`node_modules/@sentry/react-native/ios/Swift/RNSentryInternal.swift:52`, called
     from `ios/RNSentryStart.m:78`), so confirm the key still exists as an
     `Options` property -- `@property (nonatomic) BOOL enableNetworkBreadcrumbs;`
-    in `Sources/SentryObjC/Public/SentryObjCOptions.h:164` of the sentry-cocoa
-    source (and in the staged xcframework binary:
-    `strings -a Sentry | grep -x enableNetworkBreadcrumbs`). Cocoa's documented
+    in `Headers/Sentry-Swift.h:560` of the staged
+    `Sentry.xcframework/<slice>/Sentry.framework` -- and that the bare key
+    string is still in the binary:
+    `strings -a Sentry | grep -x enableNetworkBreadcrumbs`. Cocoa's documented
     default is `true`, so a regression here puts request URLs back into native
     crash reports. One direction is now checked for you: since #877 the init
     literal is typed as a plain `ReactNativeOptions`, so an upstream removal of

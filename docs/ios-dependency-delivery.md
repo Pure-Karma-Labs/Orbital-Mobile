@@ -53,11 +53,11 @@ decision, not a build one.
 
 | What | Value | Where it lives |
 |---|---|---|
-| `@sentry/react-native` | 8.34.0 | `package.json` / `package-lock.json`; `RNSentry (8.34.0)` in `ios/Podfile.lock` |
-| sentry-cocoa | 9.33.0 | **Enforced:** `expected_sentry_cocoa` in the Issue #768 guard in `ios/Podfile` (pod install fails if the staged version differs). Upstream source: `sentry_cocoa_version` in `node_modules/@sentry/react-native/RNSentry.podspec` |
-| `Sentry.xcframework.zip` SHA256 | `ede8d9a33a43f70d33e2f24752a681dc9dcb4a7b6245bd6bca2fa7b30e2c63f5` | `SENTRY_COCOA_XCFRAMEWORK_CHECKSUMS['9.33.0']['Sentry']` in `sentry_utils.rb`; independently matched against sentry-cocoa's `Package.swift` binary-target checksum at tag 9.33.0 |
-| Local cache | `~/Library/Caches/sentry-react-native/xcframeworks/9.33.0/` | Build machine; CI cache key `sentry-xcframework-<os>-<hash of podspec + sentry_utils.rb>` |
-| sentry-android (Android native SDK) | 8.62.0 (sentry-native 0.17.3 underneath) | **Recorded only, not enforced.** Upstream source: `sentryAndroidVersion` in `node_modules/@sentry/react-native/android/build.gradle`. There is no Android equivalent of the #768 guard: the applied groovy `sentry.gradle` carries no version assertion, and Dependabot's gradle ecosystem does not cover `/android`. This row is the only control |
+| `@sentry/react-native` | 8.37.0 | `package.json` / `package-lock.json`; `RNSentry (8.37.0)` in `ios/Podfile.lock` |
+| sentry-cocoa | 9.36.0 | **Enforced:** `expected_sentry_cocoa` in the Issue #768 guard in `ios/Podfile` (pod install fails if the staged version differs). Upstream source: `sentry_cocoa_version` in `node_modules/@sentry/react-native/RNSentry.podspec` |
+| `Sentry.xcframework.zip` SHA256 | `a449c2594ae1cd89a607e126029543237dc074621c305ae82a4d0f53567c4628` | `SENTRY_COCOA_XCFRAMEWORK_CHECKSUMS['9.36.0']['Sentry']` in `sentry_utils.rb`; independently matched against sentry-cocoa's `Package.swift` binary-target checksum at tag 9.36.0 |
+| Local cache | `~/Library/Caches/sentry-react-native/xcframeworks/9.36.0/` | Build machine; CI cache key `sentry-xcframework-<os>-<hash of podspec + sentry_utils.rb>` |
+| sentry-android (Android native SDK) | 8.66.0 | **Recorded only, not enforced.** Upstream source: `sentryAndroidVersion` in `node_modules/@sentry/react-native/android/build.gradle`. There is no Android equivalent of the #768 guard: the applied groovy `sentry.gradle` carries no version assertion, and Dependabot's gradle ecosystem does not cover `/android`. This row is the only control |
 
 **Note:** nothing verifies the SHA256 row against `node_modules` at install
 time; the Podfile literal enforces the version row. Any bump must update this
@@ -109,9 +109,9 @@ Any `@sentry/react-native` bump:
 7. Stale staged versions under `ios/Pods/sentry-xcframeworks` are pruned
    upstream, **conditionally**. Since `@sentry/react-native` **8.22.0**
    (getsentry/sentry-react-native PR **6534**, undocumented in Sentry's
-   changelog; we are on 8.34.0), `stage_sentry_xcframework_in_pods` deletes
+   changelog; we are on 8.37.0), `stage_sentry_xcframework_in_pods` deletes
    every directory under the staging root whose basename is not the current
-   sentry-cocoa version — `node_modules/@sentry/react-native/scripts/sentry_utils.rb:227-231`.
+   sentry-cocoa version — `node_modules/@sentry/react-native/scripts/sentry_utils.rb:229-230`.
    It runs during **podspec evaluation**, i.e. before the Issue #768
    `post_install` guard, so the old CI failure mode is pre-empted: CI's
    `Cache CocoaPods` step has `restore-keys: pods-<os>-`, so when
@@ -164,13 +164,16 @@ Any `@sentry/react-native` bump:
    on Android and iOS — a system string, not PII; no pin needed. Also changed how
    JS callback options (`beforeSend`, `beforeBreadcrumb`, etc.) are stripped before
    native SDK init: the explicit deny-list destructure was replaced by
-   `withoutFunctionValues` (strips any function-valued key) at `wrapper.js:46-54`;
+   `withoutFunctionValues` (strips any function-valued key) at `wrapper.js:26-37`;
    the effective behaviour is unchanged but items 10–11 below update their line refs.
    No new default-on native options.
    8.31 added `applicationKey` / `moduleMetadata` for Expo third-party error
    filtering — no-op without the Expo plugin; no pin needed. `sendDefaultPii` was
    un-deprecated (our explicit `false` pin in `src/sentryInit.ts` stays valid and
-   required). No new default-on native options.
+   required). Note: in 8.37.0, `sendDefaultPii` was moved from `Options` to
+   `BaseReactNativeOptions` via `Omit<Options, '...sendDefaultPii...'>` and re-added
+   in `BaseReactNativeOptions` — it still exists on `ReactNativeOptions` and our pin
+   still passes `tsc`. No new default-on native options.
    8.32 added `enableJsHangTracking` (experimental, iOS only, default `false`);
    the JS SDK reads it in `integrations/default.js` to decide whether to push
    `jsHangTrackingIntegration` — the native hang event assembles on the sentry-cocoa
@@ -178,15 +181,29 @@ Any `@sentry/react-native` bump:
    note). `wrapper.js` line 158 also strips it and `jsHangTimeoutInterval` from the
    options forwarded to the native init call. No other default-on native options.
    Reviewed with no new default-on native options or data-collection changes:
-   8.33, 8.34. Edit this line for clean versions; add an entry only when a
-   version changes a pin, an anchor, or a behaviour.
+   8.33, 8.34.
+   8.35 added `_experiments.enableWatchdogTerminationsV2` (iOS, experimental,
+   opt-in, default not set/false): no pin needed. Added `enableUserInteractionBreadcrumbs`
+   (Android, default-on control to disable existing native user interaction breadcrumbs):
+   Android always captured these; this only adds a way to turn them off. No new
+   data collection. Added `enableAnrFingerprinting` (Android, default `true` since
+   sentry-android 8.35): grouping behaviour change, not data collection.
+   8.36 no new default-on native options or data-collection changes.
+   8.37 added `metricKitHangReportingMode` (iOS, requires `enableMetricKit: true`
+   which we don't set): no impact. Added `attachJsHangFlamegraph` (requires
+   `enableJsHangTracking: true` which we pin to `false`): no impact; it is
+   stripped at `wrapper.js:158` together with `enableJsHangTracking`. The trace
+   sync fix (7107) auto-syncs JS trace ID to native SDKs before first navigation —
+   with our `tracesSampleRate: 0` no traces are created, so this is a no-op.
+   Edit this line for clean versions; add an entry only when a version changes
+   a pin, an anchor, or a behaviour.
 
 The next three items are the payload-boundary triggers from #746. They apply to
 any `@sentry/react-native` bump and to any sentry-cocoa bump underneath it
 (sentry-cocoa moves when `sentry_cocoa_version` in `RNSentry.podspec` moves).
 Each rests on undocumented internals of the installed package, so re-verify by
-reading the files named, not the release notes. Line numbers are 8.34.0 /
-sentry-cocoa 9.33.0.
+reading the files named, not the release notes. Line numbers are 8.37.0 /
+sentry-cocoa 9.36.0.
 
 10. **`enableNetworkBreadcrumbs` still reaches native.** The option is an
     iOS-only sentry-cocoa one. It has had a React Native typing since 8.28
@@ -197,26 +214,26 @@ sentry-cocoa 9.33.0.
     (`wrapper.js:26`) strips every function-typed key (`beforeSend`,
     `beforeBreadcrumb`, etc.), and an explicit destructure at `wrapper.js:158`
     strips `integrations`, `ignoreErrors`, `logsOrigin`, `profilingOptions`,
-    `androidProfilingOptions`, `enableJsHangTracking`, `jsHangTimeoutInterval`.
+    `androidProfilingOptions`, `enableJsHangTracking`, `jsHangTimeoutInterval`,
+    `attachJsHangFlamegraph` (added in 8.37).
     `enableNetworkBreadcrumbs: false` is a boolean and passes through both
     filters. If it is added to the destructure at line 158, or if
     `withoutFunctionValues` is changed to strip non-function
     values, the flag stops applying silently. On the cocoa side the dictionary
     is parsed by `RNSentryInternal.options(fromDictionary:)`
     (`node_modules/@sentry/react-native/ios/Swift/RNSentryInternal.swift:52`, called
-    from `ios/RNSentryStart.m:80`), so confirm the key still exists as an
+    from `ios/RNSentryStart.m:78`), so confirm the key still exists as an
     `Options` property -- `@property (nonatomic) BOOL enableNetworkBreadcrumbs;`
-    in `Headers/Sentry-Swift.h:560` of the staged
-    `Sentry.xcframework/<slice>/Sentry.framework` -- and that the bare key
-    string is still in the binary:
-    `strings -a Sentry | grep -x enableNetworkBreadcrumbs`. Cocoa's documented
+    in `Sources/SentryObjC/Public/SentryObjCOptions.h:164` of the sentry-cocoa
+    source (and in the staged xcframework binary:
+    `strings -a Sentry | grep -x enableNetworkBreadcrumbs`). Cocoa's documented
     default is `true`, so a regression here puts request URLs back into native
     crash reports. One direction is now checked for you: since #877 the init
     literal is typed as a plain `ReactNativeOptions`, so an upstream removal of
-    `enableNetworkBreadcrumbs?` from `options.d.ts:245` fails `tsc --noEmit` as
+    `enableNetworkBreadcrumbs?` from `options.d.ts:260` fails `tsc --noEmit` as
     an excess property on `src/sentryInit.ts` -- a build break, not a silent
     no-op. Android's sibling option `enableNetworkEventBreadcrumbs`
-    (`options.d.ts:258`) records connectivity-state crumbs with no request
+    (`options.d.ts:273`) records connectivity-state crumbs with no request
     URLs, so it is deliberately left at its default and not pinned.
 11. **`wrapper.js` still strips `beforeSend` / `beforeBreadcrumb` from the
     native options** (via `withoutFunctionValues` at `wrapper.js:26`,
@@ -234,8 +251,9 @@ sentry-cocoa 9.33.0.
 12. **Native breadcrumbs are still merged before `beforeSend`.**
     `node_modules/@sentry/react-native/dist/js/integrations/devicecontext.js`
     merges the native breadcrumb buffer inside a `processEvent` event processor
-    (declared at line 13, defined at line 16): deduplicate, `concat`, sort by
-    timestamp, `slice(-maxBreadcrumbs)` (lines 70-75). Event processors run
+    (declared at line 13, defined at line 16): `deduplicateNativeHttpBreadcrumbs`
+    removes native HTTP crumbs that duplicate JS XHR/fetch crumbs, then `concat`,
+    sort by timestamp, `slice(-maxBreadcrumbs)` (lines 70-75). Event processors run
     before `beforeSend` and after `beforeBreadcrumb`, which is the entire reason
     `scrubEvent` re-filters breadcrumbs. If this moves out of `processEvent` (or
     starts running after `beforeSend`), the re-filter no longer covers native
@@ -312,7 +330,7 @@ one legal home, the `missing_links` block in `ios/Podfile` — never the podspec
 
 | What | Value | Where it lives |
 |---|---|---|
-| `@react-native-firebase/app`, `/messaging` | 26.4.1 | `package.json` / `package-lock.json`; `RNFBApp (26.4.1)` in `ios/Podfile.lock` |
+| `@react-native-firebase/app`, `/messaging` | 26.4.2 | `package.json` / `package-lock.json`; `RNFBApp (26.4.2)` in `ios/Podfile.lock` |
 | Firebase iOS SDK | 12.19.3 | **Enforced:** `exactVersion` on the firebase-ios-sdk `XCRemoteSwiftPackageReference` in `ios/OrbitalMobile.xcodeproj/project.pbxproj`, checked by `scripts/verify-firebase-spm.rb` against `sdkVersions.ios.firebase` in the installed RNFB package on every `pod install`; resolved into `Package.resolved` (same script + ci.yml gate) |
 | firebase-ios-sdk revision | `42cf1417c51c…` (tag 12.19.3) | `Package.resolved` `state.revision`; recorded here so a same-version revision swap is a visible two-file diff. Re-record at every bump. |
 | Package URL (supply-chain anchor) | `https://github.com/firebase/firebase-ios-sdk.git` | **Literal** `ORBITAL_FIREBASE_SPM_URL` in `ios/Podfile` (mirrored by the `rnfb-spm-dynamic` invariant); guard 1 requires the installed RNFB's `firebaseSpmUrl` to equal it, the verifier requires the pbxproj reference and the pin `location` to equal it |

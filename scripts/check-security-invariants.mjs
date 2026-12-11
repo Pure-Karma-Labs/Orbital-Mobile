@@ -7252,6 +7252,244 @@ for (const file of MI_READ_SILENT_FILES) {
 }
 
 // ---------------------------------------------------------------------------
+// 36. fts-rowid-coupling (#923, migration 011)
+//
+// Migration 011 keys both FTS5 tables on their PARENT ROW'S ROWID:
+// `thread_fts.rowid == orbital_threads.rowid`, same for replies. That makes a
+// cheap delete possible (the 005 triggers deleted by an UNINDEXED column, a
+// full FTS scan per row — 42.9 s for 1 000 threads), and it makes two write
+// shapes unsafe:
+//
+//  (a) `REPLACE INTO orbital_threads|orbital_replies`, with or without the
+//      `INSERT OR` prefix — SQLite accepts both spellings of the same
+//      statement. REPLACE deletes the row and inserts a new one, which takes a
+//      NEW rowid, so the old FTS row is orphaned PERMANENTLY — nothing can
+//      delete a rowid that no longer exists, and `recursive_triggers` is OFF
+//      so the `_ad` trigger never fires on the delete half either.
+//      `saveThread`/`saveReply` use `INSERT … ON CONFLICT(id) DO UPDATE SET …`,
+//      which keeps the rowid.
+//
+//  (b) Any direct write to `thread_fts` / `reply_fts` from outside
+//      `src/database/migrations/`. The index is trigger-maintained; a hand
+//      INSERT/REPLACE/UPDATE/DELETE (or an FTS5 command like
+//      `VALUES('rebuild')`) can write a row at a rowid no parent owns, and such
+//      an orphan costs a stale search hit. Reads (`WHERE thread_fts MATCH ?`)
+//      are untouched by this clause — searchRepository.ts is expected to query
+//      both tables.
+//
+//  (c) A migration AFTER 011 that renumbers the parent rowids without
+//      rebuilding FTS in the same migration: the 12-step table rebuild
+//      (`CREATE TABLE orbital_…_new` … `RENAME TO orbital_…`) that 003/004 use,
+//      or a `VACUUM`. Both parent tables have a TEXT PRIMARY KEY, so their
+//      rowid is implicit and SQLite is free to reassign it. Afterwards `_ad`
+//      and `_au` delete by a rowid that now belongs to a DIFFERENT row, so they
+//      clear or overwrite an unrelated thread's index entry while the stale
+//      plaintext of the row they meant to touch survives in the index. The
+//      remedy is to re-run 011's rebuild block (`INSERT INTO thread_fts(rowid,
+//      …)` and `INSERT INTO reply_fts(rowid, …)`) in that same migration.
+//
+//      Scoped to numbered migration files whose `NNN_` prefix is ABOVE 011:
+//      004 performs exactly this rebuild and predates the invariant, so a
+//      whole-directory arm would be permanently red against a file no device
+//      can re-run any other way. Scoped by filename rather than by the
+//      `VERSION` export so the check stays textual (no import, no eval), and
+//      because the filename prefix is the order `migrations/index.ts` applies
+//      them in.
+//
+//  (d) A `VACUUM` anywhere in src/ outside `src/database/migrations/`. Nothing
+//      in the app runs one today; the point of the arm is that a maintenance
+//      helper added later cannot quietly renumber the rowids at runtime, where
+//      no migration gets a chance to rebuild FTS afterwards.
+//
+// The write regexes are whitespace-tolerant across NEWLINES, because the real
+// form is a multi-line template literal in a repository (`INSERT OR REPLACE
+// INTO orbital_threads\n    (id, …)`), and mutation-tested in exactly that
+// shape. Arms (c) and (d) match against the file with `//` line comments and
+// JSDoc continuation lines stripped, so prose about a rebuild does not trip
+// them; `--` comments INSIDE a migration's SQL template literal still count,
+// which errs toward reporting.
+//
+// Test files are exempt from all four: `migrations.ddl.test.ts` deliberately
+// executes the REPLACE form (the leg that documents the orphan it creates) and
+// writes stray FTS rows by hand to prove the triggers tolerate them.
+// ---------------------------------------------------------------------------
+
+const FTS_COUPLING_ISSUE = '#923';
+const FTS_REPLACE_RULE = 'fts-rowid-coupling-no-replace';
+const FTS_DIRECT_WRITE_RULE = 'fts-rowid-coupling-no-direct-write';
+const FTS_REBUILD_RULE = 'fts-rowid-coupling-rebuild-needs-fts';
+const FTS_VACUUM_RULE = 'fts-rowid-coupling-no-vacuum';
+const FTS_MIGRATIONS_DIR = join(SRC, 'database', 'migrations');
+const THREAD_REPO = join(SRC, 'database', 'repositories', 'threadRepository.ts');
+const REPLY_REPO = join(SRC, 'database', 'repositories', 'replyRepository.ts');
+
+/** The migration that established the coupling. Arm (c) only looks past it. */
+const FTS_ROWID_MIGRATION = 11;
+
+const FTS_REPLACE_RE = /(?:INSERT\s+OR\s+)?REPLACE\s+INTO\s+(orbital_threads|orbital_replies)\b/gi;
+const FTS_DIRECT_WRITE_RE =
+  /(?:INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO|REPLACE\s+INTO|DELETE\s+FROM|UPDATE)\s+(thread_fts|reply_fts)\b/gi;
+
+/** `src/database/migrations/012_foo.ts` -> `12`; `index.ts` -> no match. */
+const FTS_MIGRATION_FILE_RE = /(?:^|\/)(\d+)_[^/]*\.ts$/;
+
+/** The three ways a migration can renumber an implicit parent rowid. */
+const FTS_ROWID_RENUMBER_RES = [
+  [
+    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?orbital_(?:threads|replies)_new\b/i,
+    'a parent-table rebuild (`CREATE TABLE orbital_…_new`)',
+  ],
+  [
+    /RENAME\s+TO\s+orbital_(?:threads|replies)\b/i,
+    'a parent-table rebuild (`RENAME TO orbital_…`)',
+  ],
+  [/\bVACUUM\b/i, 'a `VACUUM`'],
+];
+
+const FTS_THREAD_REBUILD_RE = /INSERT\s+INTO\s+thread_fts\s*\(\s*rowid\b/i;
+const FTS_REPLY_REBUILD_RE = /INSERT\s+INTO\s+reply_fts\s*\(\s*rowid\b/i;
+const FTS_VACUUM_RE = /\bVACUUM\b/i;
+
+/**
+ * Blank out `//` line comments and JSDoc continuation lines, preserving line
+ * count (so reported line numbers still point at the real file).
+ */
+const stripJsComments = (text) =>
+  text
+    .split('\n')
+    .map((line) => (/^\s*\*/.test(line) ? '' : line.replace(/\/\/.*$/, '')))
+    .join('\n');
+
+const isFtsTestFile = (rel) =>
+  rel.includes('__tests__/') ||
+  rel.includes('.test.ts') ||
+  rel.includes('.test.tsx') ||
+  rel.includes('testUtils/');
+
+const lineOfIndex = (text, index) => text.slice(0, index).split('\n').length;
+
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (isFtsTestFile(rel)) continue;
+
+  const text = readFileSync(file, 'utf8');
+
+  FTS_REPLACE_RE.lastIndex = 0;
+  let m;
+  while ((m = FTS_REPLACE_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      FTS_REPLACE_RULE,
+      `\`${m[0].replace(/\s+/g, ' ')}\` — REPLACE assigns a new rowid and orphans this row's FTS entry forever (the bare \`REPLACE INTO\` spelling is the same statement as \`INSERT OR REPLACE INTO\`). Use \`INSERT … ON CONFLICT(id) DO UPDATE SET …\` listing every non-id column, blobs NULLed (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+
+  if (rel.startsWith(FTS_MIGRATIONS_DIR)) continue;
+
+  FTS_DIRECT_WRITE_RE.lastIndex = 0;
+  while ((m = FTS_DIRECT_WRITE_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      FTS_DIRECT_WRITE_RULE,
+      `a direct write to \`${m[1]}\` outside src/database/migrations/ — the FTS index is maintained by the 011 triggers, keyed on the parent rowid; a hand-written row can sit at a rowid no parent owns (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+}
+
+// Arms (c) and (d): rowid renumbering. In a post-011 migration it is allowed
+// only alongside an FTS rebuild; outside the migrations directory it is not
+// allowed at all.
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (isFtsTestFile(rel)) continue;
+
+  const code = stripJsComments(readFileSync(file, 'utf8'));
+
+  if (rel.startsWith(FTS_MIGRATIONS_DIR)) {
+    const numbered = FTS_MIGRATION_FILE_RE.exec(rel);
+    if (!numbered || Number(numbered[1]) <= FTS_ROWID_MIGRATION) continue;
+
+    const hit = FTS_ROWID_RENUMBER_RES.find(([re]) => re.test(code));
+    if (!hit) continue;
+
+    const hasThreadRebuild = FTS_THREAD_REBUILD_RE.test(code);
+    const hasReplyRebuild = FTS_REPLY_REBUILD_RE.test(code);
+    if (hasThreadRebuild && hasReplyRebuild) continue;
+
+    const missing = [
+      hasThreadRebuild ? null : 'INSERT INTO thread_fts(rowid, …)',
+      hasReplyRebuild ? null : 'INSERT INTO reply_fts(rowid, …)',
+    ].filter(Boolean);
+    report(
+      file,
+      lineOfIndex(code, code.search(hit[0])),
+      FTS_REBUILD_RULE,
+      `this migration contains ${hit[1]}, which reassigns the implicit rowids of orbital_threads/orbital_replies, but it does not rebuild FTS: no ${missing.join(' and no ')}. Migration 011 keys both FTS tables on the parent rowid, so after a renumber \`_ad\`/\`_au\` clear or overwrite an UNRELATED row's index entry while the stale plaintext survives. Re-run 011's rebuild block in this migration (${FTS_COUPLING_ISSUE})`,
+    );
+    continue;
+  }
+
+  const vacuumIndex = code.search(FTS_VACUUM_RE);
+  if (vacuumIndex !== -1) {
+    report(
+      file,
+      lineOfIndex(code, vacuumIndex),
+      FTS_VACUUM_RULE,
+      `a \`VACUUM\` outside src/database/migrations/ — it may renumber the implicit rowids of orbital_threads/orbital_replies, de-coupling every FTS row from its parent with no migration left to rebuild the index (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+}
+
+// Non-vacuity: the two writers this clause protects must still exist and must
+// still carry the UPSERT. Without this, deleting `saveThread` — or quietly
+// rewriting it as a bare INSERT that loses the server's update — would leave
+// both bans above passing over nothing at all.
+//
+// The UPSERT is matched INSIDE the `SAVE_*_SQL` template literal, not anywhere
+// in the file: a whole-file regex is satisfied by a docstring that spells the
+// phrase out, and both of these files have docstrings that do exactly that.
+// A template literal carrying an interpolation (`${…}`) does not match, which
+// is intended — the statement these legs bind has to be static.
+const SAVE_SQL_UPSERT_RE = /ON\s+CONFLICT\s*\(\s*id\s*\)\s+DO\s+UPDATE\s+SET/i;
+
+for (const [repo, exportName] of [
+  [THREAD_REPO, 'SAVE_THREAD_SQL'],
+  [REPLY_REPO, 'SAVE_REPLY_SQL'],
+]) {
+  let text;
+  try {
+    text = readFileSync(repo, 'utf8');
+  } catch {
+    report(repo, 1, FTS_REPLACE_RULE, `file is missing — it owns the UPSERT the 011 FTS rowid coupling depends on (${FTS_COUPLING_ISSUE})`);
+    continue;
+  }
+
+  const literal = new RegExp(`export\\s+const\\s+${exportName}\\s*=\\s*\`([^\`]*)\``, '').exec(
+    text,
+  );
+  if (!literal) {
+    report(
+      repo,
+      1,
+      FTS_REPLACE_RULE,
+      `no \`export const ${exportName} = \\\`…\\\`\` static template literal — migration 011's FTS keying depends on this exact statement, and \`migrations.ddl.test.ts\` binds it (${FTS_COUPLING_ISSUE})`,
+    );
+    continue;
+  }
+
+  if (!SAVE_SQL_UPSERT_RE.test(literal[1])) {
+    report(
+      repo,
+      lineOfIndex(text, literal.index),
+      FTS_REPLACE_RULE,
+      `no \`ON CONFLICT(id) DO UPDATE SET\` inside \`${exportName}\` — the rowid-preserving UPSERT is what migration 011's FTS keying requires, and a mention in a comment is not one (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
 

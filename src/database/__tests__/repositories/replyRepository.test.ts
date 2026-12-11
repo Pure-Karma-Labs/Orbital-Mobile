@@ -42,14 +42,14 @@ describe('replyRepository', () => {
   // =========================================================================
 
   describe('saveReply', () => {
-    it('executes INSERT OR REPLACE with correct params, writing epoch MILLISECONDS (#821)', () => {
+    it('executes the UPSERT with correct params, writing epoch MILLISECONDS (#821)', () => {
       const exec = jest.fn((_sql: string, _params?: unknown[]) => ({ rows: [], rowsAffected: 1 }));
       makeDb(exec);
 
       saveReply(sampleReply);
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       const params = insertCall[1];
@@ -76,7 +76,7 @@ describe('replyRepository', () => {
       saveReply({ ...sampleReply, createdAt: 1758800000123.7, updatedAt: 1758800000456.2 });
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       expect(insertCall[1][7]).toBe(1758800000123);
@@ -90,7 +90,7 @@ describe('replyRepository', () => {
       saveReply({ ...sampleReply, body: null });
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       expect(insertCall[1][3]).toBeNull();
@@ -103,10 +103,56 @@ describe('replyRepository', () => {
       saveReply({ ...sampleReply, parentReplyId: 'parent-reply-1' });
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       expect(insertCall[1][5]).toBe('parent-reply-1');
+    });
+
+    it('upserts on id, never REPLACEs, and keeps every column in DO UPDATE SET (#923)', () => {
+      // Migration 011 keys reply_fts on orbital_replies.rowid. `INSERT OR
+      // REPLACE` deletes the row and inserts a new one — a NEW rowid — which
+      // orphans the old FTS row permanently, so the statement MUST stay an
+      // UPSERT. And because REPLACE used to reset every unlisted column to its
+      // default, `DO UPDATE SET` has to name all of them; the two blob NULLs at
+      // the end are exactly what makes the UPSERT byte-equivalent to the
+      // REPLACE it replaced (a kept-stale body_encrypted would make
+      // decryption-on-read disagree with the plaintext body).
+      const exec = jest.fn((_sql: string, _params?: unknown[]) => ({ rows: [], rowsAffected: 1 }));
+      makeDb(exec);
+
+      saveReply(sampleReply);
+
+      const sql = (
+        exec.mock.calls.find(
+          (c) => typeof c[0] === 'string' && (c[0] as string).includes('INTO orbital_replies'),
+        ) as unknown as [string, unknown[]]
+      )[0];
+      expect(sql).toBeDefined();
+      expect(sql).toContain('ON CONFLICT(id) DO UPDATE SET');
+      expect(sql).not.toContain('INSERT OR REPLACE');
+      expect(sql).toMatch(/^INSERT INTO orbital_replies/);
+
+      // Every non-id column takes the incoming value.
+      for (const col of [
+        'thread_id',
+        'author_id',
+        'body',
+        'author_username',
+        'parent_reply_id',
+        'depth',
+        'created_at',
+        'updated_at',
+        'sync_status',
+      ]) {
+        expect(sql).toContain(`${col} = excluded.${col}`);
+      }
+
+      // Every encrypted blob column is cleared.
+      for (const col of ['body_encrypted', 'body_iv']) {
+        expect(sql).toContain(`${col} = NULL`);
+        expect(sql).not.toContain(`${col} = excluded.${col}`);
+      }
     });
 
     it('no-ops when database is not initialized', () => {
@@ -140,7 +186,7 @@ describe('replyRepository', () => {
       saveReplyBatch('thread-1', [sampleReply, reply2]);
 
       const insertCalls = exec.mock.calls.filter(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       );
       expect(insertCalls).toHaveLength(2);
     });
@@ -182,7 +228,7 @@ describe('replyRepository', () => {
       saveReplyBatch('thread-1', [wrongThread]);
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       // thread_id should be the declared batch threadId, not the reply's threadId

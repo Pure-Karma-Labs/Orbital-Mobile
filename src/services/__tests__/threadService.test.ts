@@ -1717,8 +1717,9 @@ describe.each(THREAD_PAGE_MODES)('#883 thread list page — $name', (mode) => {
     // store row to 9000/5 while it is in flight, and the response (computed
     // before that reply) carries null/0. Only the pre-request snapshot can
     // tell this apart from a per-viewer lowering (#897) — and the pair has to
-    // move together, or the slot and the count disagree. saveThreadBatch is
-    // INSERT OR REPLACE, so the live pair must reach SQLite too. The snapshot
+    // move together, or the slot and the count disagree. saveThreadBatch
+    // overwrites every non-id column (an UPSERT since migration 011), so the
+    // live pair must reach SQLite too. The snapshot
     // is taken per PAGE, so a walk page protects a mid-request reply exactly
     // as the head refresh does.
     setStoreThreads({

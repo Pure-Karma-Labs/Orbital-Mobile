@@ -77,13 +77,19 @@ function readRow(raw: Record<string, unknown>): Thread {
   return thread as Thread;
 }
 
-/** The params array of the INSERT OR REPLACE a `saveThread` call emitted. */
+/**
+ * The params array of the UPSERT a `saveThread` call emitted.
+ *
+ * Located by `ON CONFLICT(id) DO UPDATE` — the clause migration 011 depends on
+ * (#923). REPLACE would take a new rowid and orphan the thread's FTS row, so
+ * this locator fails loudly if the statement ever regresses to that form.
+ */
 function insertParams(thread: Thread): unknown[] {
   const exec = jest.fn((_sql: string, _params?: unknown[]) => ({ rows: [], rowsAffected: 1 }));
   makeDb(exec);
   saveThread(thread);
   const insertCall = exec.mock.calls.find(
-    (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+    (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
   ) as unknown as [string, unknown[]];
   expect(insertCall).toBeDefined();
   return insertCall[1];
@@ -96,14 +102,14 @@ describe('threadRepository', () => {
   });
 
   describe('saveThread', () => {
-    it('executes INSERT OR REPLACE with correct params and writes epoch MILLISECONDS (#844)', () => {
+    it('executes the UPSERT with correct params and writes epoch MILLISECONDS (#844)', () => {
       const exec = jest.fn((_sql: string, _params?: unknown[]) => ({ rows: [], rowsAffected: 1 }));
       makeDb(exec);
 
       saveThread(sampleThread);
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       const params = insertCall[1];
@@ -130,7 +136,7 @@ describe('threadRepository', () => {
       });
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       const params = insertCall[1];
@@ -146,10 +152,62 @@ describe('threadRepository', () => {
       saveThread({ ...sampleThread, lastReplyAt: null });
 
       const insertCall = exec.mock.calls.find(
-        (c) => typeof c[0] === 'string' && (c[0] as string).includes('INSERT OR REPLACE'),
+        (c) => typeof c[0] === 'string' && (c[0] as string).includes('ON CONFLICT(id) DO UPDATE'),
       ) as unknown as [string, unknown[]];
       expect(insertCall).toBeDefined();
       expect(insertCall[1][9]).toBeNull();
+    });
+
+    it('upserts on id, never REPLACEs, and keeps every column in DO UPDATE SET (#923)', () => {
+      // Migration 011 keys thread_fts on orbital_threads.rowid. `INSERT OR
+      // REPLACE` deletes the row and inserts a new one — a NEW rowid — which
+      // orphans the old FTS row permanently, so the statement MUST stay an
+      // UPSERT. And because REPLACE used to reset every unlisted column to its
+      // default, `DO UPDATE SET` has to name all of them; the four blob NULLs
+      // at the end are exactly what makes the UPSERT byte-equivalent to the
+      // REPLACE it replaced (a kept-stale title_encrypted would make
+      // decryption-on-read disagree with the plaintext columns).
+      const exec = jest.fn((_sql: string, _params?: unknown[]) => ({ rows: [], rowsAffected: 1 }));
+      makeDb(exec);
+
+      saveThread(sampleThread);
+
+      const sql = (
+        exec.mock.calls.find(
+          (c) => typeof c[0] === 'string' && (c[0] as string).includes('INTO orbital_threads'),
+        ) as unknown as [string, unknown[]]
+      )[0];
+      expect(sql).toBeDefined();
+      expect(sql).toContain('ON CONFLICT(id) DO UPDATE SET');
+      expect(sql).not.toContain('INSERT OR REPLACE');
+      expect(sql).toMatch(/^INSERT INTO orbital_threads/);
+
+      // Every non-id column takes the incoming value.
+      for (const col of [
+        'conversation_id',
+        'author_id',
+        'title',
+        'body',
+        'author_username',
+        'content_type',
+        'pinned',
+        'reply_count',
+        'last_reply_at',
+        'created_at',
+        'updated_at',
+        'sync_status',
+        'is_import',
+        'import_source',
+        'media_count',
+      ]) {
+        expect(sql).toContain(`${col} = excluded.${col}`);
+      }
+
+      // Every encrypted blob column is cleared.
+      for (const col of ['title_encrypted', 'title_iv', 'body_encrypted', 'body_iv']) {
+        expect(sql).toContain(`${col} = NULL`);
+        expect(sql).not.toContain(`${col} = excluded.${col}`);
+      }
     });
 
     it('no-ops when database is not initialized', () => {

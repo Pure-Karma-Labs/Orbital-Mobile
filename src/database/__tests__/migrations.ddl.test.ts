@@ -41,8 +41,10 @@
  * and is the reason this suite is a gate rather than a nicety. It rewrites both
  * FTS5 virtual tables and all six triggers so that an FTS row's rowid IS its
  * parent's rowid; the invariant is only observable by EXECUTING the DDL, and a
- * break in it is silent on a device (a search returns another thread, a delete
- * clears the wrong row). The legs below pin the invariant, the UPSERT it
+ * break in it is silent on a device (a delete or an update clears the wrong
+ * row, and the plaintext it meant to clear stays searchable — searches
+ * themselves stay self-consistent, because `searchAll` filters on the FTS
+ * row's own conversation_id). The legs below pin the invariant, the UPSERT it
  * requires in threadRepository/replyRepository, and — in the last describe — a
  * committed bench that catches a return to the quadratic 005 delete shape.
  */
@@ -583,6 +585,54 @@ function rowidOf(
   return scalar(db, `SELECT rowid AS n FROM ${table} WHERE id = ?`, id);
 }
 
+/**
+ * The whole rowid coupling, in both directions, for both tables — four
+ * queries, every one of which must come back 0:
+ *
+ *  - mis-keyed: an FTS row joined to its parent BY ID whose rowids differ.
+ *    That row is the one `_ad`/`_au` can never reach.
+ *  - orphaned: an FTS row whose rowid has no parent row at all. That row is
+ *    stale plaintext nothing will ever delete, and it is also the rowid a
+ *    later parent INSERT may collide with.
+ *
+ * It is VACUOUS on an empty index, so every caller asserts the row counts
+ * first and then calls this.
+ */
+function expectFtsCoupled(db: DatabaseSync): void {
+  expect(
+    scalar(
+      db,
+      `SELECT COUNT(*) AS n FROM thread_fts f
+         JOIN orbital_threads t ON t.id = f.thread_id
+        WHERE t.rowid != f.rowid`,
+    ),
+  ).toBe(0);
+  expect(
+    scalar(
+      db,
+      `SELECT COUNT(*) AS n FROM reply_fts f
+         JOIN orbital_replies r ON r.id = f.reply_id
+        WHERE r.rowid != f.rowid`,
+    ),
+  ).toBe(0);
+  expect(
+    scalar(
+      db,
+      `SELECT COUNT(*) AS n FROM thread_fts f
+         LEFT JOIN orbital_threads t ON t.rowid = f.rowid
+        WHERE t.id IS NULL`,
+    ),
+  ).toBe(0);
+  expect(
+    scalar(
+      db,
+      `SELECT COUNT(*) AS n FROM reply_fts f
+         LEFT JOIN orbital_replies r ON r.rowid = f.rowid
+        WHERE r.id IS NULL`,
+    ),
+  ).toBe(0);
+}
+
 /** Bind `SAVE_THREAD_SQL` — the 16 positional params `saveThread` builds, in its order. */
 function saveThreadRow(
   db: DatabaseSync,
@@ -845,28 +895,16 @@ describe('migration 011 DDL (executed on the real 001→004→005→010 chain)',
            SELECT reply_id FROM reply_fts GROUP BY reply_id HAVING COUNT(*) > 1)`,
       ),
     ).toBe(0);
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM thread_fts f
-           JOIN orbital_threads t ON t.id = f.thread_id
-          WHERE t.rowid != f.rowid`,
-      ),
-    ).toBe(0);
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM reply_fts f
-           JOIN orbital_replies r ON r.id = f.reply_id
-          WHERE r.rowid != f.rowid`,
-      ),
-    ).toBe(0);
+    expectFtsCoupled(db);
     db.close();
   });
 
   // The orphan-tolerance clause in `_ai`/`_au`. A build with migrations up to
-  // 010 can open a v11 database (the runner has no newer-DB guard) and its
-  // 005-shaped triggers write FTS rows this build's `_ad` cannot reach. If the
+  // 010 can open a v11 database (the runner has no newer-DB guard). Triggers
+  // live in the DATABASE, so that build runs THESE triggers — the orphan comes
+  // from its own writer: pre-#923 `saveThread` issues `INSERT OR REPLACE`,
+  // which re-inserts the row at a new rowid and leaves an FTS row stranded at
+  // the vacated one, where this build's `_ad` can never reach it. If the
   // triggers inserted blindly, the next parent INSERT that landed on such a
   // rowid would hit an FTS5 constraint error and ABORT the parent write — a
   // thread that could never be cached again.
@@ -994,12 +1032,145 @@ describe('migration 011 DDL (executed on the real 001→004→005→010 chain)',
         /DELETE\s+FROM\s+reply_fts\s+WHERE\s+rowid\s*=\s*new\.rowid/i,
       );
     }
-    // `_au` must stay narrow: it fires only on the indexed columns, so a
-    // reply_count or pinned write costs no FTS work.
+    // `_au` must stay narrow: it fires only on the columns an FTS row is built
+    // from, so a reply_count or pinned write costs no FTS work. That set is
+    // wider than the indexed text — `thread_fts` stores conversation_id (which
+    // `searchAll` filters on) and `reply_fts` stores thread_id plus the
+    // conversation_id derived from it.
     expect(byName.get('thread_fts_au')).toMatch(
-      /AFTER\s+UPDATE\s+OF\s+title,\s*body,\s*author_username/i,
+      /AFTER\s+UPDATE\s+OF\s+conversation_id,\s*title,\s*body,\s*author_username/i,
     );
-    expect(byName.get('reply_fts_au')).toMatch(/AFTER\s+UPDATE\s+OF\s+body,\s*author_username/i);
+    expect(byName.get('reply_fts_au')).toMatch(
+      /AFTER\s+UPDATE\s+OF\s+thread_id,\s*body,\s*author_username/i,
+    );
+    // And no wider: the columns a reply_count/pinned write touches must not be
+    // in either list.
+    for (const name of ['thread_fts_au', 'reply_fts_au']) {
+      const updateOf = /AFTER\s+UPDATE\s+OF\s+([\s\S]*?)\s+ON\s+/i.exec(byName.get(name)!)![1];
+      expect(updateOf).not.toMatch(/\b(?:reply_count|pinned|updated_at|sync_status)\b/i);
+    }
+    db.close();
+  });
+
+  // The `AFTER UPDATE OF` lists have to cover the NON-TEXT columns an FTS row
+  // carries, not just the searchable ones. `searchAll` filters
+  // `conversation_id = ?` on the FTS row itself, and `reply_fts`'s
+  // conversation_id is derived from the reply's thread_id — which
+  // `SAVE_REPLY_SQL`'s `DO UPDATE SET` assigns. Were either column missing
+  // from its trigger, moving a thread between orbits (or a reply between
+  // threads) would leave the row indexed under the old orbit: unreachable
+  // where it now lives, and reachable where it no longer is.
+  it('re-indexes when a thread changes conversation_id, or a reply changes thread_id', () => {
+    const db = openThreadChainThrough011();
+
+    const inConversation = (term: string, conversationId: string): number =>
+      scalar(
+        db,
+        'SELECT COUNT(*) AS n FROM thread_fts WHERE thread_fts MATCH ? AND conversation_id = ?',
+        term,
+        conversationId,
+      );
+
+    saveThreadRow(db, 'thread-1', 'movedthreadbody');
+    saveThreadRow(db, 'thread-2', 'otherthreadbody');
+    saveReplyRow(db, 'reply-1', 'thread-1', 'movedreplybody');
+
+    // Fixture: both rows are indexed under conv-1, the only orbit so far.
+    expect(inConversation('movedthreadbody', 'conv-1')).toBe(1);
+    expect(inConversation('movedthreadbody', 'conv-2')).toBe(0);
+
+    // A thread moves orbit. `_au` has to fire on conversation_id alone — no
+    // title, body or author_username column is touched here.
+    db.prepare('UPDATE orbital_threads SET conversation_id = ? WHERE id = ?').run(
+      'conv-2',
+      'thread-1',
+    );
+    expect(inConversation('movedthreadbody', 'conv-2')).toBe(1);
+    expect(inConversation('movedthreadbody', 'conv-1')).toBe(0);
+    expect(threadFtsRows(db)).toBe(2);
+
+    // Its REPLIES keep the old conversation_id: `reply_fts` denormalises it,
+    // and no trigger runs from a thread UPDATE onto reply_fts. Each reply
+    // picks the new value up the next time that reply itself is written. Both
+    // halves of this are latent today — nothing moves a thread between orbits
+    // — and widening the trigger to walk every reply of an updated thread is
+    // exactly the full-scan cost 011 exists to remove.
+    const replyRow = db
+      .prepare('SELECT thread_id, conversation_id FROM reply_fts WHERE reply_id = ?')
+      .get('reply-1')!;
+    expect(replyRow).toEqual({ thread_id: 'thread-1', conversation_id: 'conv-1' });
+
+    // A reply moves thread, into a thread sitting in a third orbit. Its FTS
+    // row has to pick up both the new thread_id and the derived
+    // conversation_id, off an UPDATE that touches neither body nor
+    // author_username.
+    db.prepare('UPDATE orbital_threads SET conversation_id = ? WHERE id = ?').run(
+      'conv-3',
+      'thread-2',
+    );
+    db.prepare('UPDATE orbital_replies SET thread_id = ? WHERE id = ?').run('thread-2', 'reply-1');
+    expect(
+      db
+        .prepare('SELECT thread_id, conversation_id FROM reply_fts WHERE reply_id = ?')
+        .get('reply-1')!,
+    ).toEqual({ thread_id: 'thread-2', conversation_id: 'conv-3' });
+    expect(replyFtsRows(db)).toBe(1);
+
+    // And neither re-index broke the coupling.
+    expectFtsCoupled(db);
+    db.close();
+  });
+
+  // 011 keeps 005's INNER JOIN onto orbital_threads in the reply rebuild
+  // (011:83-88). A reply whose thread row is absent — a WS arrival out of
+  // order — is indexed by the trigger with a NULL conversation_id, and
+  // `searchAll` filters `conversation_id = ?`, so such a row is unreachable by
+  // any search. The rebuild drops it rather than carrying it forward.
+  it('leaves a reply with no parent thread out of reply_fts on the 011 rebuild', () => {
+    const db = openThreadChain();
+    db.exec(SQL_V10);
+
+    insertLegacyThread(db, 'thread-1', 'realthreadbody');
+    insertLegacyReply(db, 'reply-1', 'thread-1', 'realreplybody');
+    // No orbital_threads row named `thread-ghost` — there is no FK on
+    // orbital_replies.thread_id after 004, so this insert is allowed.
+    insertLegacyReply(db, 'reply-orphan', 'thread-ghost', 'orphanreplybody');
+
+    // Fixture: the 005 trigger DID index it, with a NULL conversation_id. So
+    // the assertion after the migration is about the rebuild, not about an
+    // empty table.
+    expect(replyFtsRows(db)).toBe(2);
+    expect(matchReplies(db, 'orphanreplybody')).toBe(1);
+
+    db.exec(SQL_V11);
+
+    expect(replyFtsRows(db)).toBe(1);
+    expect(
+      db
+        .prepare('SELECT reply_id FROM reply_fts')
+        .all()
+        .map((r) => String(r.reply_id)),
+    ).toEqual(['reply-1']);
+    expect(matchReplies(db, 'orphanreplybody')).toBe(0);
+    // The reply row itself is untouched — only its index entry went away.
+    expect(scalar(db, 'SELECT COUNT(*) AS n FROM orbital_replies')).toBe(2);
+    expectFtsCoupled(db);
+
+    // A later save of that reply re-indexes it through `reply_fts_ai`/`_au`,
+    // with a NULL conversation_id, which `searchAll`'s filter still excludes.
+    saveReplyRow(db, 'reply-orphan', 'thread-ghost', 'orphanreplybody');
+    expect(
+      db.prepare('SELECT conversation_id FROM reply_fts WHERE reply_id = ?').get('reply-orphan')!
+        .conversation_id,
+    ).toBe(null);
+    expect(
+      scalar(
+        db,
+        'SELECT COUNT(*) AS n FROM reply_fts WHERE reply_fts MATCH ? AND conversation_id = ?',
+        'orphanreplybody',
+        'conv-1',
+      ),
+    ).toBe(0);
     db.close();
   });
 
@@ -1043,41 +1214,9 @@ describe('migration 011 DDL (executed on the real 001→004→005→010 chain)',
     expect(threadFtsRows(db)).toBe(threads);
     expect(replyFtsRows(db)).toBe(replies);
 
-    // No FTS row sits at a rowid other than its parent's…
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM thread_fts f
-           JOIN orbital_threads t ON t.id = f.thread_id
-          WHERE t.rowid != f.rowid`,
-      ),
-    ).toBe(0);
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM reply_fts f
-           JOIN orbital_replies r ON r.id = f.reply_id
-          WHERE r.rowid != f.rowid`,
-      ),
-    ).toBe(0);
-
-    // …and no FTS row lacks a parent at its rowid (the orphan shape).
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM thread_fts f
-           LEFT JOIN orbital_threads t ON t.rowid = f.rowid
-          WHERE t.id IS NULL`,
-      ),
-    ).toBe(0);
-    expect(
-      scalar(
-        db,
-        `SELECT COUNT(*) AS n FROM reply_fts f
-           LEFT JOIN orbital_replies r ON r.rowid = f.rowid
-          WHERE r.id IS NULL`,
-      ),
-    ).toBe(0);
+    // No FTS row sits at a rowid other than its parent's, and no FTS row lacks
+    // a parent at its rowid.
+    expectFtsCoupled(db);
     db.close();
   });
 
@@ -1303,22 +1442,7 @@ describe('migration 011 — CI shape gate (committed bench)', () => {
       // One index row per source row afterwards, every one coupled.
       expect(threadFtsRows(db)).toBe(BENCH_THREADS);
       expect(replyFtsRows(db)).toBe(BENCH_THREADS * BENCH_REPLIES_PER_THREAD);
-      expect(
-        scalar(
-          db,
-          `SELECT COUNT(*) AS n FROM thread_fts f
-             JOIN orbital_threads t ON t.id = f.thread_id
-            WHERE t.rowid != f.rowid`,
-        ),
-      ).toBe(0);
-      expect(
-        scalar(
-          db,
-          `SELECT COUNT(*) AS n FROM reply_fts f
-             JOIN orbital_replies r ON r.id = f.reply_id
-            WHERE r.rowid != f.rowid`,
-        ),
-      ).toBe(0);
+      expectFtsCoupled(db);
 
       // eslint-disable-next-line no-console -- the measured number is the point of a bench; CI logs it beside the pass
       console.log(

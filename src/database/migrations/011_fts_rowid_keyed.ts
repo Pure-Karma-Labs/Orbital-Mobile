@@ -23,10 +23,17 @@ export const VERSION = 11;
 //     migration. Both tables have a TEXT PRIMARY KEY, so their rowid is an
 //     implicit one: SQLite is free to renumber it on a VACUUM, and a rebuild
 //     assigns fresh rowids outright. Either one silently de-couples every FTS
-//     row from its parent — searches then return other members' threads and a
-//     delete clears the wrong row. Nothing in this app runs VACUUM today
-//     (verified by grep over src/, #923); a future migration that rebuilds
-//     either table must re-run this migration's rebuild block.
+//     row from its parent. The damage is NOT that a search returns another
+//     member's thread — `searchAll` filters on the FTS row's OWN
+//     conversation_id column and never looks at a rowid, so what a hit carries
+//     stays self-consistent. The damage is on the WRITE side: `_ad` and `_au`
+//     reach their row by rowid, so after a renumber they clear or overwrite an
+//     UNRELATED thread's index entry, while the stale plaintext of the row they
+//     meant to touch stays searchable forever. Nothing in this app runs VACUUM
+//     today (verified by grep over src/, #923); a future migration that
+//     rebuilds either table must re-run this migration's rebuild block, and a
+//     `check-security-invariants` arm reports any migration past this one that
+//     renumbers without it.
 //  2. `saveThread`/`saveReply` must never go back to `INSERT OR REPLACE`.
 //     REPLACE deletes the row and inserts a new one, which assigns a NEW
 //     rowid, so the old FTS row is orphaned PERMANENTLY — nothing can delete a
@@ -59,9 +66,13 @@ export const VERSION = 11;
 // ---------------------------------------------------------------------------
 //
 // The runner has no newer-DB guard, so a build with migrations up to 010 can
-// open a v11 database: its 005-shaped triggers would write FTS rows that this
-// build's rowid-keyed `_ad` cannot reach, leaving a stray row at a rowid a
-// later INSERT may reuse. Inserting a duplicate rowid into an FTS5 table is a
+// open a v11 database. Triggers live in the DATABASE, not in the build, so
+// such a build runs THESE rowid-keyed triggers — the orphan does not come from
+// "005-shaped triggers". It comes from that build's own writer: pre-#923
+// `saveThread`/`saveReply` issue `INSERT OR REPLACE`, which deletes the row
+// (firing no `_ad`, because recursive_triggers is OFF) and re-inserts it at a
+// NEW rowid, leaving a stray FTS row at the vacated rowid — a rowid a later
+// INSERT may reuse. Inserting a duplicate rowid into an FTS5 table is a
 // constraint error, which would abort the PARENT write — a thread that can
 // never be cached again. So `_ai` and `_au` both run
 // `DELETE FROM <fts> WHERE rowid = new.rowid` FIRST, unconditionally, and only
@@ -75,10 +86,23 @@ export const VERSION = 11;
 // (`INSERT … SELECT … WHERE new.body IS NOT NULL`) instead, so clearing a body
 // removes its FTS row.
 //
-// `AFTER UPDATE OF <cols>` is kept from 005: the triggers must not fire on a
-// reply_count or pinned update, which cannot change indexed content. The
+// `AFTER UPDATE OF <cols>` stays narrow, as in 005: the triggers must not fire
+// on a reply_count or pinned update, which cannot change indexed content. The
 // UPSERT's `DO UPDATE SET` names title/body/author_username, so it always
 // fires `_au`.
+//
+// The column lists are WIDER than 005's by one column each, because the FTS
+// row stores more than the indexed text. `searchAll` filters on the FTS row's
+// own conversation_id, so `thread_fts_au` must also fire on
+// `orbital_threads.conversation_id`; and `reply_fts.thread_id` plus its
+// derived conversation_id both come from `orbital_replies.thread_id`, which
+// `SAVE_REPLY_SQL`'s `DO UPDATE SET` assigns, so `reply_fts_au` must also fire
+// on that. Without those two, moving a thread between orbits (or a reply
+// between threads) would leave the index pointing at the old one and the row
+// unreachable, or reachable from the wrong orbit's search. Both are latent
+// today — no writer changes either column to a different value — but this is
+// the migration that rewrites these triggers, so the columns are free here and
+// would cost a new migration later.
 //
 // The reply rebuild keeps 005's INNER JOIN onto orbital_threads: a reply whose
 // thread row is absent (WS arrival out of order) is indexed by the trigger with
@@ -150,14 +174,14 @@ END;
 -- Auto-sync triggers: UPDATE (unconditional delete, guarded re-insert)
 -- ============================================================
 
-CREATE TRIGGER thread_fts_au AFTER UPDATE OF title, body, author_username ON orbital_threads BEGIN
+CREATE TRIGGER thread_fts_au AFTER UPDATE OF conversation_id, title, body, author_username ON orbital_threads BEGIN
   DELETE FROM thread_fts WHERE rowid = new.rowid;
   INSERT INTO thread_fts(rowid, thread_id, conversation_id, title, body, author_username)
     SELECT new.rowid, new.id, new.conversation_id, new.title, new.body, new.author_username
     WHERE new.body IS NOT NULL;
 END;
 
-CREATE TRIGGER reply_fts_au AFTER UPDATE OF body, author_username ON orbital_replies BEGIN
+CREATE TRIGGER reply_fts_au AFTER UPDATE OF thread_id, body, author_username ON orbital_replies BEGIN
   DELETE FROM reply_fts WHERE rowid = new.rowid;
   INSERT INTO reply_fts(rowid, reply_id, thread_id, conversation_id, body, author_username)
     SELECT new.rowid, new.id, new.thread_id,

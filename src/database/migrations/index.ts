@@ -35,6 +35,8 @@ const migrations: Migration[] = [
   // parent table is rebuilt, so no disableForeignKeys. It establishes
   // "FTS rowid IS the parent rowid"; see 011_fts_rowid_keyed.ts before adding
   // any migration that rebuilds or VACUUMs orbital_threads/orbital_replies.
+  // `check-security-invariants` reports a migration numbered above 011 that
+  // renumbers those rowids without re-running 011's FTS rebuild block.
   { version: V11, sql: SQL_V11 },
 ];
 

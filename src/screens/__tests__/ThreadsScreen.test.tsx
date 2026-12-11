@@ -26,6 +26,8 @@ jest.mock('../../services/threadService', () => ({
     .mockResolvedValue({ status: 'loaded', newIdCount: 0, hasMore: true }),
   leaveThreadList: jest.fn(),
   ensureThreadEntitiesCached: jest.fn().mockReturnValue(0),
+  // #923 PR B2: the per-conversation pruning-suspend flag the screen owns.
+  setPruneSuspended: jest.fn(),
 }));
 
 jest.mock('../../services/conversationService', () => ({
@@ -41,12 +43,20 @@ jest.mock('../../hooks/useWebSocketSubscription', () => ({
   useWebSocketSubscription: jest.fn(),
 }));
 
+/**
+ * Whether the screen is the focused one (#923 PR B2). Mutable and read LAZILY
+ * by the factory below — `jest.mock` is hoisted above this declaration, so the
+ * factory may only close over the binding, never capture its value (the same
+ * reason `mockSearchState` is read through an arrow).
+ */
+let mockIsFocused = true;
 jest.mock('@react-navigation/native', () => ({
   useFocusEffect: (cb: () => (() => void) | void) => {
     const React = require('react');
     // eslint-disable-next-line react-hooks/exhaustive-deps
     React.useEffect(() => cb(), []);
   },
+  useIsFocused: () => mockIsFocused,
 }));
 
 jest.mock('../../hooks/usePullToRefresh', () => ({
@@ -205,9 +215,11 @@ const mockToggleMute = toggleMute as jest.Mock;
 
 import {
   loadThreadsForGroup,
+  hydrateThreadsFromLocal,
   loadMoreThreadsForGroup,
   leaveThreadList,
   ensureThreadEntitiesCached,
+  setPruneSuspended,
 } from '../../services/threadService';
 // #912: the load seam the group-key read-surface cases drive.
 const mockLoadThreadsForGroup = loadThreadsForGroup as jest.Mock;
@@ -215,6 +227,10 @@ const mockLoadThreadsForGroup = loadThreadsForGroup as jest.Mock;
 const mockLoadMoreThreadsForGroup = loadMoreThreadsForGroup as jest.Mock;
 const mockLeaveThreadList = leaveThreadList as jest.Mock;
 const mockEnsureThreadEntitiesCached = ensureThreadEntitiesCached as jest.Mock;
+// #923 PR B2: the disk hydrate (a PASSIVE effect, used as the ordering
+// control) and the pruning-suspend writer.
+const mockHydrateThreadsFromLocal = hydrateThreadsFromLocal as jest.Mock;
+const mockSetPruneSuspended = setPruneSuspended as jest.Mock;
 
 // Mock @react-navigation/native-stack for navigation prop
 jest.mock('@react-navigation/native-stack', () => ({
@@ -282,6 +298,7 @@ beforeEach(() => {
   mockMutedTargets = {};
   mockKeyGeneration = 0;
   mockActiveConversationId = 'group-1';
+  mockIsFocused = true;
   mockThreadListPaging = {
     hasMore: false,
     loadingMore: false,
@@ -2008,7 +2025,10 @@ describe('ThreadsScreen — load more (#923)', () => {
       };
       await render();
 
-      expect(mockEnsureThreadEntitiesCached).toHaveBeenCalledWith(['thread-0', 'trimmed-1']);
+      expect(mockEnsureThreadEntitiesCached).toHaveBeenCalledWith(
+        ['thread-0', 'trimmed-1'],
+        { excludeQuarantined: true },
+      );
     });
 
     it('renders a result whose entity is in the map and skips one that is not', async () => {
@@ -2047,6 +2067,293 @@ describe('ThreadsScreen — load more (#923)', () => {
       // Entering scrolls; LEAVING must not add one — a walked list's position
       // survives the search overlay (#923).
       expect(scrollSpy.mock.calls.length).toBe(scrollsOnEnter);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Prune seams (#923 PR B2)
+  // -------------------------------------------------------------------------
+  //
+  // Three production changes, pinned together because they are one story: the
+  // pruning runner may hide a row, so the screen (a) hydrates search results
+  // with the quarantine exclusion, before paint rather than after, (b) keys its
+  // search empty state on the rows that will actually RENDER, and (c) suspends
+  // the runner outright while the member is in the way of it.
+  describe('prune seams (#923 PR B2)', () => {
+    /**
+     * A `useThreads` slice over a MUTABLE entity map — the store's cache, as
+     * the hydrate leaves it. `threadIdsByConversation` is deliberately empty:
+     * `ensureThreadEntitiesCached` caches entities without re-listing them, so
+     * a trimmed row reaches `threads` and never the orbit's id list.
+     */
+    function threadsSliceOver(map: Record<string, Thread>) {
+      return {
+        threads: map,
+        threadIdsByConversation: {},
+        threadLastViewedAt: {},
+        replies: {},
+        replyIdsByThread: {},
+        activeThreadId: null,
+        setThreads: jest.fn(),
+        upsertThread: jest.fn(),
+        removeThread: jest.fn(),
+        setActiveThread: jest.fn(),
+        markThreadViewed: jest.fn(),
+        setReplies: jest.fn(),
+        upsertReply: jest.fn(),
+        addOptimisticThread: jest.fn(),
+        addOptimisticReply: jest.fn(),
+        updateThreadSyncStatus: jest.fn(),
+        updateReplySyncStatus: jest.fn(),
+      };
+    }
+
+    /** Labels the seams push as they run, in the order they ran. */
+    let orderLog: string[] = [];
+
+    /**
+     * Records the commit's LAYOUT phase from one level ABOVE the screen, which
+     * is what makes the hydrate's effect kind observable at all.
+     *
+     * React runs a child's layout effects before its parent's, and every
+     * layout effect of a commit before any passive effect of it — measured in
+     * this renderer: child-layout, parent-layout, child-passive,
+     * parent-passive. So the screen's own passive effects are NOT a sufficient
+     * control: the hydrate is declared above them and passive effects also run
+     * in declaration order, so it would come first either way. Running before
+     * THIS parent's layout effect is something only a layout effect can do.
+     */
+    function LayoutProbe({ children }: { children: React.ReactNode }): React.ReactElement {
+      React.useLayoutEffect(() => {
+        orderLog.push('probe-layout');
+      }, []);
+      return children as React.ReactElement;
+    }
+
+    /** Mount the screen under the probe, then flush the passive effects. */
+    async function renderUnderProbe(): Promise<ReactTestRenderer> {
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          React.createElement(
+            ThemeProvider,
+            { colorSchemeOverride: 'light' },
+            React.createElement(
+              LayoutProbe,
+              null,
+              React.createElement(ThreadsScreen, {
+                navigation: mockNavigation as unknown as React.ComponentProps<
+                  typeof ThreadsScreen
+                >['navigation'],
+                route: mockRoute as unknown as React.ComponentProps<
+                  typeof ThreadsScreen
+                >['route'],
+              }),
+            ),
+          ),
+        );
+      });
+      await act(async () => {
+        await flush();
+      });
+      return renderer;
+    }
+
+    afterEach(() => {
+      // `jest.clearAllMocks()` clears CALLS, not implementations, so anything
+      // installed with `mockImplementation` here would leak into every later
+      // case in the file. Put the suite's defaults back by hand.
+      mockEnsureThreadEntitiesCached.mockImplementation(() => 0);
+      mockHydrateThreadsFromLocal.mockImplementation(() => undefined);
+      mockLoadThreadsForGroup.mockImplementation(() => Promise.resolve([]));
+      // And the threads slice, which one case re-points at a mutable map.
+      setRows(3);
+    });
+
+    it('the search hydrate opts into the exclusion', async () => {
+      // A label per seam, pushed as it runs. `ensureThreadEntitiesCached` is
+      // reached from the screen's one LAYOUT effect; the disk hydrate and the
+      // orbit load are the two passive effects it must precede.
+      orderLog = [];
+      mockEnsureThreadEntitiesCached.mockImplementation(() => {
+        orderLog.push('hydrate-entities');
+        return 0;
+      });
+      mockHydrateThreadsFromLocal.mockImplementation(() => {
+        orderLog.push('hydrate-local');
+      });
+      mockLoadThreadsForGroup.mockImplementation(() => {
+        orderLog.push('load-group');
+        return Promise.resolve([]);
+      });
+
+      mockSearchState = {
+        ...mockSearchState,
+        searchText: 'thread',
+        isSearching: true,
+        resultThreadIds: ['thread-0', 'thread-1'],
+      };
+      await renderUnderProbe();
+
+      // The opt-in itself. Search is the one read path that could otherwise
+      // hand a quarantined thread's entity back and re-paint its row, so the
+      // exclusion is passed explicitly rather than left to the shared read.
+      expect(mockEnsureThreadEntitiesCached).toHaveBeenCalledWith(
+        ['thread-0', 'thread-1'],
+        { excludeQuarantined: true },
+      );
+
+      // And it ran as a LAYOUT effect. React runs every layout effect of a
+      // commit before any passive effect of that commit, which is what keeps
+      // "No results" off the screen for the frame between the FTS ids landing
+      // and their entities reaching the store (`showSearchEmpty` keys on the
+      // rows that render). The parent probe's layout effect is the clause that
+      // actually bites: see `LayoutProbe` for why the two passive labels alone
+      // would pass under a plain `useEffect` too.
+      const hydrateAt = orderLog.indexOf('hydrate-entities');
+      expect(hydrateAt).toBeGreaterThanOrEqual(0);
+      expect(orderLog).toContain('probe-layout');
+      expect(orderLog).toContain('hydrate-local');
+      expect(orderLog).toContain('load-group');
+      expect(hydrateAt).toBeLessThan(orderLog.indexOf('probe-layout'));
+      expect(hydrateAt).toBeLessThan(orderLog.indexOf('hydrate-local'));
+      expect(hydrateAt).toBeLessThan(orderLog.indexOf('load-group'));
+    });
+
+    it("a search result whose entity isn't cached yet does not render the empty state", async () => {
+      const TRIMMED_TITLE = 'Trimmed tail row';
+      // Results land BEFORE entities: FTS answers from disk, and a trimmed
+      // row's entity only reaches the store once the hydrate has run. So the
+      // map starts without it and the hydrate is what puts it there.
+      const cached: Record<string, Thread> = {};
+      const storesMock = jest.requireMock('../../stores') as { useThreads: jest.Mock };
+      storesMock.useThreads.mockImplementation(() => threadsSliceOver(cached));
+
+      mockEnsureThreadEntitiesCached.mockImplementation((ids: readonly string[]) => {
+        let loaded = 0;
+        for (const id of ids) {
+          if (cached[id] !== undefined) continue;
+          cached[id] = makeThreadFixture({
+            id,
+            conversationId: 'group-1',
+            authorId: 'user-1',
+            authorUsername: 'alice',
+            title: TRIMMED_TITLE,
+            body: null,
+            createdAt: now,
+            updatedAt: now,
+            lastReplyAt: null,
+          });
+          loaded++;
+        }
+        return loaded;
+      });
+
+      mockSearchState = {
+        ...mockSearchState,
+        searchText: 'trimmed',
+        isSearching: true,
+        resultThreadIds: ['trimmed-1'],
+      };
+      const renderer = await render();
+      // The hydrate has cached the entity by now; a re-render is what lets the
+      // screen read it back, since the store here is a mock whose write
+      // notifies nobody.
+      await rerender(renderer);
+
+      // Renderable, therefore not "No results". The empty state is keyed on
+      // rows, and this row exists the moment its entity does.
+      expect(find(renderer, 'search-empty-state')).toBe(0);
+      expect(texts(renderer)).toContain(TRIMMED_TITLE);
+    });
+
+    it('a result that cannot render falls back to the empty state', async () => {
+      // `thread-0`'s author, from the surrounding `setRows(3)`. Its entity IS
+      // in the map — the row is dropped on the way to `listRows`.
+      mockBlockedSet = new Set(['user-1']);
+      mockSearchState = {
+        ...mockSearchState,
+        searchText: 'thread',
+        isSearching: true,
+        resultThreadIds: ['thread-0'],
+      };
+      const renderer = await render();
+
+      // The case the old `resultThreadIds`-keyed condition got wrong: one
+      // result id, nothing renderable, and so a blank list with no copy on it.
+      expect(find(renderer, 'search-empty-state')).toBeGreaterThan(0);
+      expect(texts(renderer).join('\n')).toContain('No results for');
+    });
+
+    it('search open suspends the prune, close resumes it', async () => {
+      const renderer = await render();
+      // Mounted with search closed and the screen focused: nothing is standing
+      // in the runner's way, so it is explicitly NOT suspended.
+      expect(mockSetPruneSuspended).toHaveBeenCalledWith('group-1', false);
+
+      mockSearchState = { ...mockSearchState, searchText: 'thread', isSearching: true };
+      await rerender(renderer);
+      // A hide behind an open result list would pull a row out from under it.
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', true);
+
+      mockSearchState = { ...mockSearchState, searchText: '', isSearching: false };
+      await rerender(renderer);
+      // LAST, not merely "called with": every dep change writes twice (the
+      // cleanup resumes, the re-run re-decides), so only the final write is the
+      // state the runner is actually left in.
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', false);
+    });
+
+    it('blur suspends, focus resumes', async () => {
+      const renderer = await render();
+      expect(mockSetPruneSuspended).toHaveBeenCalledWith('group-1', false);
+
+      // Whatever the member is doing, it is not this list — the runner must not
+      // compete with the screen they are actually on.
+      mockIsFocused = false;
+      await rerender(renderer);
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', true);
+
+      mockIsFocused = true;
+      await rerender(renderer);
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', false);
+    });
+
+    it('an orbit switch resumes the old orbit and suspends the new one', async () => {
+      mockSearchState = { ...mockSearchState, searchText: 'thread', isSearching: true };
+      const renderer = await render();
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', true);
+
+      mockActiveConversationId = 'group-2';
+      await rerender(renderer);
+
+      const calls = mockSetPruneSuspended.mock.calls as Array<[string, boolean]>;
+      const resumedOld = calls.findIndex((c) => c[0] === 'group-1' && c[1] === false);
+      const suspendedNew = calls.findIndex((c) => c[0] === 'group-2' && c[1] === true);
+      expect(resumedOld).toBeGreaterThanOrEqual(0);
+      expect(suspendedNew).toBeGreaterThanOrEqual(0);
+      // The cleanup closes over the orbit it was mounted with, so it RESUMES
+      // the one being left, and the re-run then suspends the new one. Resuming
+      // is the safe direction: leaving the old orbit suspended would stop its
+      // pruning for the rest of the session, whereas an early resume can only
+      // let the runner START — pruning is nominate-then-prove-then-quarantine,
+      // so it cannot destroy anything a later re-check would veto.
+      expect(resumedOld).toBeLessThan(suspendedNew);
+    });
+
+    it('unmount resumes the prune', async () => {
+      // Mount SUSPENDED, so the final resume is a real transition rather than
+      // a repeat of the value the flag already had.
+      mockSearchState = { ...mockSearchState, searchText: 'thread', isSearching: true };
+      const renderer = await render();
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', true);
+
+      act(() => {
+        renderer.unmount();
+      });
+
+      // No orbit is left suspended for the rest of the session by one visit.
+      expect(mockSetPruneSuspended).toHaveBeenLastCalledWith('group-1', false);
     });
   });
 

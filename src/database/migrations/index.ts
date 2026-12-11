@@ -10,6 +10,7 @@ import { VERSION as V8, SQL as SQL_V8 } from './008_drop_media_sync_tables';
 import { VERSION as V9, SQL as SQL_V9 } from './009_meta_import_tables';
 import { VERSION as V10, SQL as SQL_V10 } from './010_thread_import_display';
 import { VERSION as V11, SQL as SQL_V11 } from './011_fts_rowid_keyed';
+import { VERSION as V12, SQL as SQL_V12 } from './012_thread_prune_quarantine';
 
 interface Migration {
   version: number;
@@ -38,6 +39,10 @@ const migrations: Migration[] = [
   // `check-security-invariants` reports a migration numbered above 011 that
   // renumbers those rowids without re-running 011's FTS rebuild block.
   { version: V11, sql: SQL_V11 },
+  // 012 CREATEs one new table and its index (#923 PR B2's quarantine). It
+  // touches no existing table, row or trigger — so no disableForeignKeys, and
+  // 011's FTS rowid coupling is unaffected.
+  { version: V12, sql: SQL_V12 },
 ];
 
 /**

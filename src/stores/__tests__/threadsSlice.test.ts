@@ -93,6 +93,7 @@ function makeStore() {
     media: {},
     mediaIdsByThread: {},
     mediaIdsByReply: {},
+    mediaPurgeGeneration: 0,
     mergeMediaForThread: jest.fn(),
     mergeMediaForReply: jest.fn(),
     mergeMediaBatch: jest.fn(),
@@ -101,6 +102,7 @@ function makeStore() {
     updateMediaDownloadState: jest.fn(),
     updateMediaUploadState: jest.fn(),
     removeMedia: jest.fn(),
+    removeMediaBatch: jest.fn(),
     removeMediaForAuthor: jest.fn(),
     removeMediaForAuthors: jest.fn(),
 
@@ -861,6 +863,203 @@ describe('threadsSlice — trimThreadsToHead (#923)', () => {
     store.getState().trimThreadsToHead('conv-unknown', ['anything']);
 
     expect(store.getState().threads).toBe(before);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #923 — the shared thread purge
+// ---------------------------------------------------------------------------
+
+describe('threadsSlice — purgeThreads (#923)', () => {
+  const pagingSlot = {
+    hasMore: true,
+    loadingMore: false,
+    loadMoreFailed: false,
+    totalCount: 120,
+    reopenCount: 0,
+  };
+
+  /**
+   * Two threads of conv-1, each with its own replies, its own read watermark
+   * and one shared paging slot — i.e. every key the purge manifest classifies
+   * is populated before the pass runs.
+   */
+  function seedTwoThreads() {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [
+      makeThread({ id: 'thread-1', createdAt: 2000 }),
+      makeThread({ id: 'thread-2', createdAt: 1000 }),
+    ]);
+    store.getState().setReplies('thread-1', [
+      makeReply({ id: 'reply-1a', threadId: 'thread-1' }),
+      makeReply({ id: 'reply-1b', threadId: 'thread-1' }),
+    ]);
+    store.getState().setReplies('thread-2', [
+      makeReply({ id: 'reply-2a', threadId: 'thread-2' }),
+    ]);
+    store.getState().markThreadViewed('thread-1');
+    store.getState().markThreadViewed('thread-2');
+    store.getState().setThreadListPaging('conv-1', pagingSlot);
+    store.getState().setActiveThread('thread-1');
+    return store;
+  }
+
+  it('purgeThreads: one set() per pass, id-list key survives, every treated key honoured', () => {
+    const store = seedTwoThreads();
+    const pagingBefore = store.getState().threadListPaging['conv-1'];
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().purgeThreads('conv-1', ['thread-1', 'thread-2'], 'full');
+    unsubscribe();
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect('thread-2' in state.threads).toBe(false);
+    // The conversation's ENTRY survives an emptying purge:
+    // `handleImportCompleted` reads `undefined` as "never loaded".
+    expect('conv-1' in state.threadIdsByConversation).toBe(true);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    // Replies are reached THROUGH replyIdsByThread, never scanned — the key
+    // the old boolean manifest would have silently no-op'd.
+    expect(Object.keys(state.replies)).toEqual([]);
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect('thread-2' in state.replyIdsByThread).toBe(false);
+    expect('thread-1' in state.threadLastViewedAt).toBe(false);
+    expect('thread-2' in state.threadLastViewedAt).toBe(false);
+    expect(state.activeThreadId).toBeNull();
+    // threadListPaging is UNTOUCHED on purpose: a purge is not a page, and a
+    // fresh object there re-renders both list screens.
+    expect(state.threadListPaging['conv-1']).toBe(pagingBefore);
+    expect(state.threadListPaging['conv-1']).toEqual(pagingSlot);
+    expect(notifications).toBe(1);
+  });
+
+  it('no set() when nothing would change — every treated key', () => {
+    // The seeded state has a non-empty conversation list, replies and
+    // watermarks for OTHER threads, and an active thread — none of which the
+    // doomed ids appear in. A destructive pass that finds nothing must not
+    // re-render a list or trigger the MMKV persist.
+    const store = seedTwoThreads();
+    const before = store.getState();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'full');
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'narrow');
+    // An empty id set is a no-op too, whatever the treatment.
+    store.getState().purgeThreads('conv-1', [], 'full');
+    store.getState().purgeThreads('conv-1', new Set<string>(), 'full');
+    unsubscribe();
+
+    expect(store.getState()).toBe(before);
+    expect(notifications).toBe(0);
+  });
+
+  it('an ABSENT conversation key stays absent', () => {
+    // The mirror of the surviving-entry rule: a purge must never CREATE the
+    // entry either, or a list that was never loaded would read as loaded+empty.
+    const store = makeStore();
+    store.getState().upsertThread(makeThread({ id: 'thread-1', conversationId: 'conv-1' }));
+
+    store.getState().purgeThreads('conv-unknown', ['thread-1'], 'full');
+
+    expect('conv-unknown' in store.getState().threadIdsByConversation).toBe(false);
+    // The entity leg still ran — only the list leg was skipped.
+    expect('thread-1' in store.getState().threads).toBe(false);
+  });
+
+  it('narrow treatment keeps threadLastViewedAt', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'narrow');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    // A DM thread row IS a message: losing its watermark resurrects an unread
+    // badge for a conversation the member has already read.
+    expect(state.replies['reply-1a']).toBeDefined();
+    expect(state.replyIdsByThread['thread-1']).toEqual(['reply-1a']);
+    expect(state.threadLastViewedAt['thread-1']).toBeDefined();
+  });
+
+  it('a hard delete after a hide still drops replies and threadLastViewedAt', () => {
+    // The regression pin for a reducer that reads a MISSING ENTITY instead of
+    // the pre-purge state: the narrow pass already removed `threads[id]`, so
+    // the later full pass has only replyIdsByThread to reach the replies by.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'narrow');
+    expect(store.getState().replies['reply-1a']).toBeDefined();
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'full');
+
+    const state = store.getState();
+    expect(state.replies['reply-1a']).toBeUndefined();
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect('thread-1' in state.threadLastViewedAt).toBe(false);
+  });
+
+  it('removeThread passes the narrow set', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+    store.getState().setActiveThread('thread-1');
+
+    store.getState().removeThread('thread-1');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    expect(state.replies['reply-1a']).toBeDefined();
+    expect(state.replyIdsByThread['thread-1']).toEqual(['reply-1a']);
+    expect(state.threadLastViewedAt['thread-1']).toBeDefined();
+    expect(state.activeThreadId).toBeNull();
+  });
+
+  it('trimThreadsToHead delegates and no longer leaks replies', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'tail-1' }),
+      makeThread({ id: 'tail-2' }),
+    ]);
+    store.getState().setReplies('head-1', [makeReply({ id: 'reply-head', threadId: 'head-1' })]);
+    store.getState().setReplies('tail-1', [makeReply({ id: 'reply-tail-1', threadId: 'tail-1' })]);
+    store.getState().setReplies('tail-2', [makeReply({ id: 'reply-tail-2', threadId: 'tail-2' })]);
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().trimThreadsToHead('conv-1', ['head-1']);
+    unsubscribe();
+
+    const state = store.getState();
+    expect(state.threadIdsByConversation['conv-1']).toEqual(['head-1']);
+    expect('tail-1' in state.threads).toBe(false);
+    expect('tail-2' in state.threads).toBe(false);
+    // The leak the delegation fixes: the entities went, every walked row's
+    // replies stayed in memory for the life of the session.
+    expect(state.replies['reply-tail-1']).toBeUndefined();
+    expect(state.replies['reply-tail-2']).toBeUndefined();
+    expect('tail-1' in state.replyIdsByThread).toBe(false);
+    expect('tail-2' in state.replyIdsByThread).toBe(false);
+    expect(state.replies['reply-head']).toBeDefined();
+    expect(state.replyIdsByThread['head-1']).toEqual(['reply-head']);
+    expect(notifications).toBe(1);
   });
 });
 

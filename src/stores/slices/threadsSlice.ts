@@ -6,7 +6,9 @@ import type {
   SyncStatus,
   Thread,
   ThreadListPagingState,
+  ThreadPurgeTreatment,
   ThreadsSlice,
+  ThreadsState,
 } from '../../types/store';
 
 /**
@@ -83,6 +85,201 @@ function pagingStateEquals(
   b: ThreadListPagingState,
 ): boolean {
   return PAGING_STATE_KEY_LIST.every((key) => a[key] === b[key]);
+}
+
+// ---------------------------------------------------------------------------
+// The thread purge: ONE reducer, one manifest (#923)
+// ---------------------------------------------------------------------------
+
+/**
+ * How each key of {@link ThreadsState} is pruned when threads are dropped.
+ *
+ * A TREATMENT UNION, not a boolean manifest, and that distinction is the whole
+ * point: `replies` is not keyed by thread id, it is reached THROUGH
+ * `replyIdsByThread`. A `Record<keyof ThreadsState, boolean>` would have made
+ * that key a silent no-op — it would have read `true` and deleted nothing,
+ * leaving every reply of every pruned thread in memory forever. Naming the
+ * MECHANISM forces the author of a new key to say how it is reached.
+ *
+ * `satisfies Record<keyof ThreadsState, …>` is the gate (the b26e64d
+ * precedent): add a field to `ThreadsState` and this file stops compiling
+ * until it is classified. `'untouched'` is a legitimate answer — it just has
+ * to be a deliberate one.
+ *
+ * Why each key reads the way it does:
+ * - `threads` — the entity map, keyed by thread id.
+ * - `threadIdsByConversation` — the list; only the purged conversation's entry
+ *   is rewritten, and the entry itself always SURVIVES (see below).
+ * - `replies` — reached through `replyIdsByThread`, never scanned. Every
+ *   writer of `replies` (setReplies, appendReplies, upsertReply, replaceReply,
+ *   addOptimisticReply) writes the index in the same `set()`, so the index is
+ *   a complete cover of the map.
+ * - `replyIdsByThread` / `threadLastViewedAt` — keyed by thread id.
+ * - `activeThreadId` — a scalar; cleared only when it is one of the doomed.
+ * - `threadListPaging` — UNTOUCHED on purpose. The slot belongs to
+ *   `threadListWalk` (the only writer), a purge is not a page, and clearing it
+ *   here would reset `hasMore`/`reopenCount` and scroll a live list to the top.
+ */
+const THREAD_PURGE_TREATMENT = {
+  threads: 'by-thread-id',
+  threadIdsByConversation: 'conversation-list',
+  replies: 'replies-via-index',
+  replyIdsByThread: 'by-thread-id',
+  activeThreadId: 'active-thread-scalar',
+  threadLastViewedAt: 'by-thread-id',
+  threadListPaging: 'untouched',
+} satisfies Record<
+  keyof ThreadsState,
+  | 'by-thread-id'
+  | 'replies-via-index'
+  | 'conversation-list'
+  | 'active-thread-scalar'
+  | 'untouched'
+>;
+
+type ThreadPurgeKeyTreatment =
+  (typeof THREAD_PURGE_TREATMENT)[keyof typeof THREAD_PURGE_TREATMENT];
+
+/** The manifest, inverted once at module load: treatment -> the keys it covers. */
+function purgeKeysFor(
+  treatment: ThreadPurgeKeyTreatment,
+): (keyof ThreadsState)[] {
+  return (
+    Object.entries(THREAD_PURGE_TREATMENT) as [
+      keyof ThreadsState,
+      ThreadPurgeKeyTreatment,
+    ][]
+  )
+    .filter(([, t]) => t === treatment)
+    .map(([key]) => key);
+}
+
+const BY_THREAD_ID_KEYS = purgeKeysFor('by-thread-id');
+const REPLIES_VIA_INDEX_KEYS = purgeKeysFor('replies-via-index');
+const CONVERSATION_LIST_KEYS = purgeKeysFor('conversation-list');
+const ACTIVE_SCALAR_KEYS = purgeKeysFor('active-thread-scalar');
+
+/**
+ * The keys the NARROW treatment may touch — the entity, the id list and the
+ * active scalar. Everything else in the manifest is full-only.
+ *
+ * Typed `Set<keyof ThreadsState>`, so a RENAME breaks the build; a newly ADDED
+ * key defaults to full-only, which is the conservative direction (narrow stays
+ * the minimum that can hide a row). See {@link ThreadPurgeTreatment}.
+ */
+const NARROW_PURGE_KEYS = new Set<keyof ThreadsState>([
+  'threads',
+  'threadIdsByConversation',
+  'activeThreadId',
+]);
+
+function treats(
+  key: keyof ThreadsState,
+  treatment: ThreadPurgeTreatment,
+): boolean {
+  return treatment === 'full' || NARROW_PURGE_KEYS.has(key);
+}
+
+/**
+ * A copy of `map` without the doomed ids, or `null` when it holds none of them.
+ *
+ * `null` (rather than the same object) is what lets the caller tell "nothing
+ * changed" apart from "changed to the same thing", key by key.
+ */
+function withoutIds<T>(
+  map: Record<string, T>,
+  doomed: Iterable<string>,
+): Record<string, T> | null {
+  let next: Record<string, T> | null = null;
+  for (const id of doomed) {
+    if (!Object.prototype.hasOwnProperty.call(map, id)) continue;
+    if (next === null) next = { ...map };
+    delete next[id];
+  }
+  return next;
+}
+
+/**
+ * Compute the single state patch a purge would apply, or `null` for a no-op.
+ *
+ * Pure, and reads ONLY the pre-purge state, so the reply sweep can use
+ * `replyIdsByThread` even though the same pass is deleting those very entries.
+ *
+ * `conversationId` is nullable for `removeThread`'s sake: a thread whose entity
+ * is already gone has no known conversation, and inventing one could rewrite
+ * the wrong list. A `null` simply skips the list leg.
+ */
+function computeThreadPurge(
+  state: ThreadsState,
+  conversationId: string | null,
+  doomed: ReadonlySet<string>,
+  treatment: ThreadPurgeTreatment,
+): Partial<ThreadsState> | null {
+  const patch: Record<string, unknown> = {};
+  let changed = false;
+
+  for (const key of BY_THREAD_ID_KEYS) {
+    if (!treats(key, treatment)) continue;
+    const next = withoutIds(
+      state[key] as unknown as Record<string, unknown>,
+      doomed,
+    );
+    if (next !== null) {
+      patch[key] = next;
+      changed = true;
+    }
+  }
+
+  for (const key of REPLIES_VIA_INDEX_KEYS) {
+    if (!treats(key, treatment)) continue;
+    const doomedReplyIds: string[] = [];
+    for (const threadId of doomed) {
+      const replyIds = state.replyIdsByThread[threadId];
+      if (replyIds) doomedReplyIds.push(...replyIds);
+    }
+    if (doomedReplyIds.length === 0) continue;
+    const next = withoutIds(
+      state[key] as unknown as Record<string, unknown>,
+      doomedReplyIds,
+    );
+    if (next !== null) {
+      patch[key] = next;
+      changed = true;
+    }
+  }
+
+  for (const key of CONVERSATION_LIST_KEYS) {
+    if (!treats(key, treatment) || conversationId === null) continue;
+    const lists = state[key] as unknown as Record<string, string[]>;
+    const ids = lists[conversationId];
+    // An ABSENT entry stays absent: `handleImportCompleted` reads `undefined`
+    // as "never loaded" and would re-fetch the whole list; `[]` means "loaded
+    // and empty". A purge must never flip the first into the second, and must
+    // never turn the second into the first either — so the entry survives a
+    // purge that empties it.
+    if (ids === undefined || !ids.some((id) => doomed.has(id))) continue;
+    patch[key] = {
+      ...lists,
+      [conversationId]: ids.filter((id) => !doomed.has(id)),
+    };
+    changed = true;
+  }
+
+  for (const key of ACTIVE_SCALAR_KEYS) {
+    if (!treats(key, treatment)) continue;
+    const current = state[key] as unknown as string | null;
+    if (current === null || !doomed.has(current)) continue;
+    patch[key] = null;
+    changed = true;
+  }
+
+  return changed ? (patch as Partial<ThreadsState>) : null;
+}
+
+function toIdSet(
+  ids: ReadonlySet<string> | readonly string[],
+): ReadonlySet<string> {
+  return ids instanceof Set ? ids : new Set(ids as readonly string[]);
 }
 
 export const createThreadsSlice: StateCreator<
@@ -176,42 +373,39 @@ export const createThreadsSlice: StateCreator<
   },
 
   trimThreadsToHead: (conversationId, keepIds) => {
-    const { threads, threadIdsByConversation, activeThreadId } = get();
-    const ids = threadIdsByConversation[conversationId];
+    const state = get();
+    const ids = state.threadIdsByConversation[conversationId];
     if (!ids || ids.length === 0) return;
 
-    const keep: ReadonlySet<string> =
-      keepIds instanceof Set ? keepIds : new Set(keepIds as readonly string[]);
+    const keep = toIdSet(keepIds);
 
-    const remaining: string[] = [];
     const dropped: string[] = [];
     for (const id of ids) {
       if (
         keep.has(id) ||
-        id === activeThreadId ||
-        threads[id]?.syncStatus === 'pending'
+        id === state.activeThreadId ||
+        state.threads[id]?.syncStatus === 'pending'
       ) {
-        remaining.push(id);
-      } else {
-        dropped.push(id);
+        continue;
       }
+      dropped.push(id);
     }
     if (dropped.length === 0) return;
 
-    const updatedThreads = { ...threads };
-    for (const id of dropped) delete updatedThreads[id];
-
-    set(
-      {
-        threads: updatedThreads,
-        threadIdsByConversation: {
-          ...threadIdsByConversation,
-          [conversationId]: remaining,
-        },
-      },
-      false,
-      'threads/trimThreadsToHead',
+    // FULL, through the shared reducer: a trim used to delete the entities and
+    // leave `replies` / `replyIdsByThread` behind for every dropped id, which
+    // leaked the whole walked tail's replies for as long as the session lived.
+    // A trimmed row's replies are re-fetchable from the server or SQLite, so
+    // dropping them is free; the watermark goes with them because the
+    // conversation-level `lastReadAt` still covers those rows.
+    const patch = computeThreadPurge(
+      state,
+      conversationId,
+      new Set(dropped),
+      'full',
     );
+    if (patch === null) return;
+    set(patch, false, 'threads/trimThreadsToHead');
   },
 
   cacheThreadEntities: (threads) => {
@@ -279,30 +473,37 @@ export const createThreadsSlice: StateCreator<
     );
   },
 
+  /**
+   * Drop ONE thread, NARROWLY (#923).
+   *
+   * Delegates to the shared purge with the narrow treatment, so the row's
+   * replies, reply index and `threadLastViewedAt` survive. That matters for the
+   * 404 dismissal this action exists for: a DM thread row IS a message
+   * (conversationService), and losing its read watermark would resurrect an
+   * unread badge for a conversation the member has already read.
+   */
+  purgeThreads: (conversationId, ids, treatment) => {
+    const doomed = toIdSet(ids);
+    if (doomed.size === 0) return;
+    const patch = computeThreadPurge(get(), conversationId, doomed, treatment);
+    if (patch === null) return;
+    set(patch, false, 'threads/purgeThreads');
+  },
+
   removeThread: (id) => {
-    const { threads, threadIdsByConversation, activeThreadId } = get();
-    const thread = threads[id];
-    const updatedThreads = { ...threads };
-    delete updatedThreads[id];
-
-    const updatedIdsByConversation = { ...threadIdsByConversation };
-    if (thread) {
-      const existingIds =
-        updatedIdsByConversation[thread.conversationId] ?? [];
-      updatedIdsByConversation[thread.conversationId] = existingIds.filter(
-        (tid) => tid !== id,
-      );
-    }
-
-    set(
-      {
-        threads: updatedThreads,
-        threadIdsByConversation: updatedIdsByConversation,
-        activeThreadId: activeThreadId === id ? null : activeThreadId,
-      },
-      false,
-      'threads/removeThread',
+    const state = get();
+    // `null` when the entity has already been dropped (a trim, a hide): there
+    // is no conversation to filter, and guessing one could rewrite the wrong
+    // list. The entity and the active scalar are still handled.
+    const conversationId = state.threads[id]?.conversationId ?? null;
+    const patch = computeThreadPurge(
+      state,
+      conversationId,
+      new Set([id]),
+      'narrow',
     );
+    if (patch === null) return;
+    set(patch, false, 'threads/removeThread');
   },
 
   setActiveThread: (id) =>

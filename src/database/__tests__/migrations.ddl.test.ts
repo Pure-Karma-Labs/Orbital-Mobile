@@ -56,6 +56,7 @@ import { SQL as SQL_V5 } from '../migrations/005_fts5_search';
 import { SQL as SQL_V9, VERSION as V9 } from '../migrations/009_meta_import_tables';
 import { SQL as SQL_V10, VERSION as V10 } from '../migrations/010_thread_import_display';
 import { SQL as SQL_V11, VERSION as V11 } from '../migrations/011_fts_rowid_keyed';
+import { SQL as SQL_V12, VERSION as V12 } from '../migrations/012_thread_prune_quarantine';
 // The EXACT statements saveThread/saveReply bind, imported rather than copied:
 // a hand copy here could drift out of the rowid coupling these legs exist to
 // prove. Both are exported for this file alone.
@@ -1455,4 +1456,169 @@ describe('migration 011 — CI shape gate (committed bench)', () => {
     },
     BENCH_TIMEOUT_MS,
   );
+});
+
+// ---------------------------------------------------------------------------
+// Migration 012 — the thread-prune quarantine table (#923 PR B2)
+//
+// 012 only CREATEs, but it is executed on the REAL chain rather than alone:
+// what has to be proved is that adding it leaves 011's FTS coupling and all
+// six triggers in place, which is only observable with them present.
+// ---------------------------------------------------------------------------
+
+const QUARANTINE_COLUMNS: Record<string, { type: string; notnull: number; pk: number }> = {
+  thread_id: { type: 'TEXT', notnull: 0, pk: 1 },
+  conversation_id: { type: 'TEXT', notnull: 1, pk: 0 },
+  first_404_at_ms: { type: 'INTEGER', notnull: 0, pk: 0 },
+  last_checked_at_ms: { type: 'INTEGER', notnull: 1, pk: 0 },
+  last_outcome: { type: 'TEXT', notnull: 1, pk: 0 },
+  confirmations: { type: 'INTEGER', notnull: 1, pk: 0 },
+};
+
+function openChainThrough012(): DatabaseSync {
+  const db = openThreadChainThrough011();
+  db.exec(SQL_V12);
+  return db;
+}
+
+describe('migration 012 DDL (executed on the real 001→004→005→010→011→012 chain)', () => {
+  it('012 creates the table and index on the real chain', () => {
+    expect(V12).toBe(12);
+    expect(V12).toBe(V11 + 1);
+    const db = openChainThrough012();
+
+    const columns = db
+      .prepare('PRAGMA table_info(thread_prune_quarantine)')
+      .all() as { name: string; type: string; notnull: number; pk: number }[];
+
+    // Exactly these six columns, no more: the repository binds them
+    // positionally and the row shape is the quarantine contract.
+    expect(columns.map((c) => c.name).sort()).toEqual(Object.keys(QUARANTINE_COLUMNS).sort());
+    for (const col of columns) {
+      const expected = QUARANTINE_COLUMNS[col.name];
+      expect({ name: col.name, type: col.type, notnull: col.notnull, pk: col.pk }).toEqual({
+        name: col.name,
+        ...expected,
+      });
+    }
+
+    // The index the per-orbit reads and the dissolved-orbit reconcile need,
+    // on the column that is readable without joining a thread row.
+    const indexes = db
+      .prepare('PRAGMA index_list(thread_prune_quarantine)')
+      .all() as { name: string }[];
+    expect(indexes.map((i) => i.name)).toContain('idx_thread_prune_quarantine_conversation');
+    const indexed = db
+      .prepare('PRAGMA index_info(idx_thread_prune_quarantine_conversation)')
+      .all() as { name: string }[];
+    expect(indexed.map((c) => c.name)).toEqual(['conversation_id']);
+
+    db.close();
+  });
+
+  it('accepts both row kinds: a bookkeeping row (first_404_at_ms NULL) and a quarantine', () => {
+    const db = openChainThrough012();
+    const insert = db.prepare(
+      `INSERT INTO thread_prune_quarantine
+         (thread_id, conversation_id, first_404_at_ms, last_checked_at_ms, last_outcome, confirmations)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run('t-book', 'conv-1', null, TS, 'other', 0);
+    insert.run('t-hidden', 'conv-1', TS, TS, '404', 1);
+
+    expect(
+      scalar(
+        db,
+        'SELECT COUNT(*) AS n FROM thread_prune_quarantine WHERE first_404_at_ms IS NOT NULL',
+      ),
+    ).toBe(1);
+    // `confirmations` defaults to 0 when the writer omits it.
+    db.prepare(
+      `INSERT INTO thread_prune_quarantine
+         (thread_id, conversation_id, last_checked_at_ms, last_outcome)
+       VALUES ('t-default', 'conv-1', ?, '200')`,
+    ).run(TS);
+    expect(
+      scalar(db, "SELECT confirmations AS n FROM thread_prune_quarantine WHERE thread_id = 't-default'"),
+    ).toBe(0);
+
+    db.close();
+  });
+
+  it('rejects a NULL last_checked_at_ms and a duplicate thread_id', () => {
+    const db = openChainThrough012();
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO thread_prune_quarantine
+             (thread_id, conversation_id, last_checked_at_ms, last_outcome)
+           VALUES ('t-1', 'conv-1', NULL, 'other')`,
+        )
+        .run(),
+    ).toThrow(/NOT NULL/i);
+
+    db.prepare(
+      `INSERT INTO thread_prune_quarantine
+         (thread_id, conversation_id, last_checked_at_ms, last_outcome)
+       VALUES ('t-1', 'conv-1', ?, 'other')`,
+    ).run(TS);
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO thread_prune_quarantine
+             (thread_id, conversation_id, last_checked_at_ms, last_outcome)
+           VALUES ('t-1', 'conv-2', ?, 'other')`,
+        )
+        .run(TS),
+    ).toThrow(/UNIQUE|PRIMARY KEY/i);
+
+    db.close();
+  });
+
+  it('re-running 012 is a no-op (IF NOT EXISTS), and it touches nothing 011 built', () => {
+    const db = openChainThrough012();
+    // A thread and a reply indexed by the 011 triggers before 012 re-runs.
+    insertLegacyThread(db, 'thread-012');
+    insertLegacyReply(db, 'reply-012', 'thread-012');
+    const threadRows = threadFtsRows(db);
+    const replyRows = replyFtsRows(db);
+
+    expect(() => db.exec(SQL_V12)).not.toThrow();
+
+    // All six 011 triggers still exist, and the index content is untouched.
+    const triggers = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+      .all() as { name: string }[];
+    expect(triggers.map((t) => t.name)).toEqual([
+      'reply_fts_ad',
+      'reply_fts_ai',
+      'reply_fts_au',
+      'thread_fts_ad',
+      'thread_fts_ai',
+      'thread_fts_au',
+    ]);
+    expect(threadFtsRows(db)).toBe(threadRows);
+    expect(replyFtsRows(db)).toBe(replyRows);
+    expectFtsCoupled(db);
+
+    db.close();
+  });
+
+  it('a quarantine row outlives the thread row it names (no FK, and the hard delete needs that)', () => {
+    const db = openChainThrough012();
+    insertLegacyThread(db, 'thread-doomed');
+    db.prepare(
+      `INSERT INTO thread_prune_quarantine
+         (thread_id, conversation_id, first_404_at_ms, last_checked_at_ms, last_outcome, confirmations)
+       VALUES ('thread-doomed', 'conv-1', ?, ?, '404', 2)`,
+    ).run(TS, TS);
+
+    // The hard-delete pass deletes the thread row first and clears the
+    // quarantine afterwards; an FK here would abort that order (or cascade the
+    // evidence away before it was acted on).
+    db.exec("DELETE FROM orbital_threads WHERE id = 'thread-doomed'");
+
+    expect(scalar(db, 'SELECT COUNT(*) AS n FROM thread_prune_quarantine')).toBe(1);
+    db.close();
+  });
 });

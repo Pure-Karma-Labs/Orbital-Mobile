@@ -322,16 +322,58 @@ export function clearWalkInflight(
  * counter that reset would show the screen a bump and then take it back within
  * the same request — a signal the screen could easily miss between renders.
  * Only {@link leaveWalk} (the screen is gone) starts it over.
+ *
+ * RETURNS THE NEW EPOCH (#923 PR B2). A pruning pass is keyed by it, and it is
+ * armed from this page: reading the epoch back with {@link peekWalk} would be a
+ * second lookup that a concurrent reopen could answer with a different
+ * generation than the one this call created.
  */
 export function openWalk(
   conversationId: string,
   page: { ids: readonly string[]; hasMore: boolean; hasCursor: boolean; totalCount: number },
-): void {
+): number {
   const entry = makeEntry();
   entry.reopenCount = walks.get(conversationId)?.reopenCount ?? 0;
   entry.headIds = [...page.ids];
   entry.totalCount = page.totalCount;
   entry.status = !page.hasMore ? 'exhausted' : page.hasCursor ? 'idle' : 'unsupported';
+  commit(conversationId, entry);
+  return entry.epoch;
+}
+
+/**
+ * Forget ids this walk is keeping — the 404 path, and nothing else (#923).
+ *
+ * A thread the detail route answered 404 for is dismissed locally, and its id
+ * is in `headIds` (and possibly `tailIds`). Leaving it there would make the
+ * NEXT refresh see a keep-set the server no longer serves: `trimThreadsToHead`
+ * keeps it listed, and a reopen would count a dropped tail and scroll the list
+ * to the top under the member.
+ *
+ * What it must NOT do, because a dismissal is not a page:
+ * - no `reopenCount` bump (that is the screen's scroll-to-top signal);
+ * - no status, cursor or `failed` change, so `hasMore` and the footer are
+ *   exactly as they were and the walk keeps paging as if nothing happened;
+ * - no `totalCount` change: that number is the server's, and the server will
+ *   report it afresh on the next page.
+ *
+ * It therefore produces NO store write at all — the mirrored paging slot is
+ * unchanged by construction, which {@link commit}'s equality check enforces
+ * rather than this function assuming it.
+ */
+export function forgetWalkIds(conversationId: string, ids: readonly string[]): void {
+  const entry = walks.get(conversationId);
+  if (entry === undefined || ids.length === 0) return;
+
+  const doomed = new Set(ids);
+  const headIds = entry.headIds.filter((id) => !doomed.has(id));
+  let changed = headIds.length !== entry.headIds.length;
+  for (const id of doomed) {
+    if (entry.tailIds.delete(id)) changed = true;
+  }
+  if (!changed) return;
+
+  entry.headIds = headIds;
   commit(conversationId, entry);
 }
 

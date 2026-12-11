@@ -274,9 +274,13 @@ const mockLoadThreadsForGroup = jest.fn((..._a: unknown[]) => Promise.resolve([]
 // #923: mocked only so the settle path can be pinned as NEVER calling it —
 // the refetch reopens the list, it does not walk pages on the member's behalf.
 const mockLoadMoreThreadsForGroup = jest.fn((..._a: unknown[]) => Promise.resolve([]));
+// #923 PR B2: the restore seam a `duplicate` verdict spends — the server
+// resolved the item to a thread that therefore exists.
+const mockRestoreQuarantinedThreads = jest.fn((..._a: unknown[]) => [] as string[]);
 jest.mock('../../threadService', () => ({
   loadThreadsForGroup: (...a: unknown[]) => mockLoadThreadsForGroup(...a),
   loadMoreThreadsForGroup: (...a: unknown[]) => mockLoadMoreThreadsForGroup(...a),
+  restoreQuarantinedThreads: (...a: unknown[]) => mockRestoreQuarantinedThreads(...a),
 }));
 
 const mockCaptureError = jest.fn();
@@ -2797,6 +2801,76 @@ describe('batch failures inside a run', () => {
     expect((mockSubmitImportBatch.mock.calls[0][1] as { items: [] }).items).toHaveLength(1);
     expect(importStore.getState().summary?.errorCode).toBeNull();
     expect(jobRow().status).toBe('completed');
+  });
+});
+
+// ===========================================================================
+// Group: the batch restore seam (#923 PR B2)
+// ===========================================================================
+
+describe('the batch restore seam (#923 PR B2)', () => {
+  it('a duplicate thread_id from a batch restores', async () => {
+    // `batchMax: 1` makes every item its own batch, so the four verdicts below
+    // reach `submitClaimedBatch` as four INDEPENDENT responses — the only way
+    // to say "this verdict restored and those three did not" about a seam that
+    // runs once per batch.
+    mockGetImportSession.mockResolvedValue({
+      importId: IMPORT_ID,
+      groupId: ORBIT,
+      status: 'open',
+      source: 'facebook',
+      declaredPosts: 4,
+      declaredBytes: 4096,
+      createdPosts: 0,
+      createdAt: '2012-08-26T00:00:00.000Z',
+      lastActivityAt: '2012-08-26T00:00:00.000Z',
+      completedAt: null,
+      allowance: allowance(),
+      limits: { ...LIMITS, batchMax: 1 },
+    });
+    seedJob({ items: 4 });
+
+    const ALIVE = threadUuid('a');
+    let batches = 0;
+    mockSubmitImportBatch.mockImplementation(
+      async (_id: string, body: { items: { importKey: string }[] }) => {
+        batches += 1;
+        const importKey = body.items[0].importKey;
+        // 1: a created post — new, so it was never hidden.
+        // 2: the duplicate the server resolved to a live thread.
+        // 3: a duplicate with no `thread_id` at all.
+        // 4: a duplicate whose `thread_id` is not a UUID v4.
+        const result =
+          batches === 1
+            ? { importKey, status: 'created' as const, threadId: threadUuid('0') }
+            : batches === 2
+              ? { importKey, status: 'duplicate' as const, threadId: ALIVE }
+              : batches === 3
+                ? { importKey, status: 'duplicate' as const }
+                : { importKey, status: 'duplicate' as const, threadId: 'thread-4' };
+        return {
+          results: [{ ...result, createdAt: '2012-08-26T00:00:00.000Z' }],
+          allowance: allowance(batches),
+        };
+      },
+    );
+
+    await confirmAndRunLaunch();
+
+    // All four were submitted one at a time, so each verdict had its own shot
+    // at the seam.
+    expect(mockSubmitImportBatch).toHaveBeenCalledTimes(4);
+    expect(jobRow().status).toBe('completed');
+    expect(itemRows().map((row) => row.status)).toEqual([
+      'created',
+      'duplicate',
+      'duplicate',
+      'duplicate',
+    ]);
+    // Exactly one call, for exactly the one id the server echoed in a shape we
+    // accept: the `created` batch and the two unusable `thread_id`s spent
+    // nothing.
+    expect(mockRestoreQuarantinedThreads.mock.calls).toEqual([[[ALIVE]]]);
   });
 });
 

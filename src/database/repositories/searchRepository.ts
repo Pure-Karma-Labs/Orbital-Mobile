@@ -1,5 +1,6 @@
 import { queryMany } from '../queryHelpers';
 import { isDatabaseInitialized } from '../connection';
+import { getQuarantinedIdSet } from './threadQuarantineRepository';
 
 const FTS5_RESERVED = new Set(['NOT', 'AND', 'OR', 'NEAR']);
 
@@ -27,6 +28,14 @@ export function sanitizeFtsQuery(input: string): string {
  * Search threads and replies within a conversation.
  * Returns deduplicated thread IDs ranked by relevance.
  * Reply matches surface their parent thread ID.
+ *
+ * QUARANTINED THREAD IDS ARE DROPPED FROM THE RESULT (#923 PR B2) — in JS, over
+ * the session Set, after both MATCHes. FTS IS DELIBERATELY UNTOUCHED: a hidden
+ * thread keeps its index rows (hiding writes nothing to disk, so a restore is
+ * free), and pushing the exclusion into the FTS statement would mean either a
+ * subquery that cannot fail open or a second index to keep in step with the 011
+ * triggers. Dropping ids here costs one membership test per hit and nothing at
+ * all when nothing is quarantined, which is the normal case.
  */
 export function searchAll(conversationId: string, query: string): string[] {
   if (!isDatabaseInitialized()) return [];
@@ -54,18 +63,21 @@ export function searchAll(conversationId: string, query: string): string[] {
     [sanitized, conversationId],
   );
 
-  // Deduplicate: thread matches first, then reply-surfaced threads
+  // Deduplicate: thread matches first, then reply-surfaced threads.
+  // `hidden` is the quarantine Set (empty, and free, in the normal case; empty
+  // too if the quarantine table cannot be read — the exclusion fails open).
+  const hidden = getQuarantinedIdSet();
   const seen = new Set<string>();
   const result: string[] = [];
 
   for (const m of threadMatches) {
-    if (!seen.has(m.thread_id)) {
+    if (!seen.has(m.thread_id) && !hidden.has(m.thread_id)) {
       seen.add(m.thread_id);
       result.push(m.thread_id);
     }
   }
   for (const m of replyMatches) {
-    if (!seen.has(m.thread_id)) {
+    if (!seen.has(m.thread_id) && !hidden.has(m.thread_id)) {
       seen.add(m.thread_id);
       result.push(m.thread_id);
     }

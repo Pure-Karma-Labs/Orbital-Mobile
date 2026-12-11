@@ -45,6 +45,10 @@ import {
 import { abortAllArchiveSessions, releaseAllPersistedParts } from './metaImport/archiveAccess';
 import { clearMessageHandlerState } from './websocket/messageHandler';
 import { clearThreadListPaging } from './threadListWalk';
+import { clearPrunePasses } from './threadPrunePass';
+import { clearPruneSession } from './threadPrune';
+import { clearMountedThreads } from './mountedThreadDetails';
+import { clearQuarantine } from '../database/repositories/threadQuarantineRepository';
 import { clearGroupKeyTelemetryState } from './groupKeyTelemetry';
 import { execute } from '../database/queryHelpers';
 import { isDatabaseInitialized, closeDatabase } from '../database/connection';
@@ -566,6 +570,22 @@ export async function localWipe({ preserveIdentity }: { preserveIdentity: boolea
   // account being wiped, plus the paging slots the footer renders from (#923).
   try { clearThreadListPaging(); } catch {
     if (__DEV__) console.warn('[LocalWipe] clearThreadListPaging failed');
+  }
+  // #923 PR B2, beside the walk clear and for the same reason: the pruning
+  // pass's premises, the per-session 404 proofs, the mounted-detail registry
+  // and the quarantine table are all this account's state. The quarantine rows
+  // in particular must not outlive the account whose threads they hide.
+  try { clearPrunePasses(); } catch {
+    if (__DEV__) console.warn('[LocalWipe] clearPrunePasses failed');
+  }
+  try { clearPruneSession(); } catch {
+    if (__DEV__) console.warn('[LocalWipe] clearPruneSession failed');
+  }
+  try { clearMountedThreads(); } catch {
+    if (__DEV__) console.warn('[LocalWipe] clearMountedThreads failed');
+  }
+  try { clearQuarantine(); } catch {
+    if (__DEV__) console.warn('[LocalWipe] clearQuarantine failed');
   }
   // Own line, next to the other per-session budgets: the group-key reporter
   // spends one event per (group, outcome) per session, and the next account on

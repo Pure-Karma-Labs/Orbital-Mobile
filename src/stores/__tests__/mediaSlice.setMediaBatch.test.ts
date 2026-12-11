@@ -94,6 +94,7 @@ function makeStore() {
         cacheThreadEntities: jest.fn(),
         setThreadListPaging: jest.fn(),
         clearThreadListPaging: jest.fn(),
+        purgeThreads: jest.fn(),
 
         // Contacts slice stubs
         contacts: {},

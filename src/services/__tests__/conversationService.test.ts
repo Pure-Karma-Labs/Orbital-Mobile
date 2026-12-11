@@ -7,6 +7,12 @@ jest.mock('../../database/repositories/threadRepository', () => ({
   deleteThreadsForConversation: jest.fn(),
 }));
 
+// #923 PR B2: the dissolved-orbit reconcile clears each purged conversation's
+// quarantine rows after the COMMIT.
+jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
+  clearQuarantine: jest.fn(),
+}));
+
 const mockGetDatabase = jest.fn();
 jest.mock('../../database/connection', () => ({
   isDatabaseInitialized: jest.fn(() => false),
@@ -17,6 +23,7 @@ jest.mock('../api/groups', () => ({
   listGroups: jest.fn(),
   listDms: jest.fn(),
   createDm: jest.fn(),
+  createGroup: jest.fn(),
   joinGroup: jest.fn(),
   getGroupMembers: jest.fn(),
   getPendingWraps: jest.fn(),
@@ -142,17 +149,19 @@ jest.mock('../../stores/useAppStore', () => ({
   },
 }));
 
-import { loadConversations, loadDmConversations, startDm, joinOrbit, fetchCreatorOrbitsDecrypted, hydrateContactsFromOrbits, ensureDmConversation, fulfillPendingWraps, wrapKeyForMember, getPendingWrapsForGroup, clearConversationServiceState, refreshContactAvatar, markConversationReadEverywhere, createInviteCode, mergeDmRecency, isMarkReadPending, _getPendingNameRegistry } from '../conversationService';
+import { createOrbit, loadConversations, loadDmConversations, startDm, joinOrbit, fetchCreatorOrbitsDecrypted, hydrateContactsFromOrbits, ensureDmConversation, fulfillPendingWraps, wrapKeyForMember, getPendingWrapsForGroup, clearConversationServiceState, refreshContactAvatar, markConversationReadEverywhere, createInviteCode, mergeDmRecency, isMarkReadPending, _getPendingNameRegistry } from '../conversationService';
 import type { Conversation } from '../../types/store';
-import { listGroups, listDms, createDm, joinGroup, getGroupMembers, getPendingWraps, submitWrappedKey, markGroupRead, generateInviteCode as generateInviteCodeApi, selfWrapGroupKey } from '../api/groups';
+import { listGroups, listDms, createDm, createGroup, joinGroup, getGroupMembers, getPendingWraps, submitWrappedKey, markGroupRead, generateInviteCode as generateInviteCodeApi, selfWrapGroupKey } from '../api/groups';
 import * as inviteCrypto from '../crypto/inviteCrypto';
 import { useAppStore } from '../../stores/useAppStore';
 import { deleteRepliesForConversation } from '../../database/repositories/replyRepository';
 import { getConversationIdsWithThreads, deleteThreadsForConversation } from '../../database/repositories/threadRepository';
+import { clearQuarantine } from '../../database/repositories/threadQuarantineRepository';
 import { isDatabaseInitialized } from '../../database/connection';
 
 const mockDeleteReplies = deleteRepliesForConversation as jest.Mock;
 const mockDeleteThreads = deleteThreadsForConversation as jest.Mock;
+const mockClearQuarantine = clearQuarantine as jest.Mock;
 const mockGetLocalConvIds = getConversationIdsWithThreads as jest.Mock;
 const mockSelfWrapGroupKey = selfWrapGroupKey as jest.Mock;
 const mockDecryptGroupKeyFromInvite = inviteCrypto.decryptGroupKeyFromInvite as jest.Mock;
@@ -166,6 +175,7 @@ const mockIsDatabaseInitialized = isDatabaseInitialized as jest.Mock;
 const mockListGroups = listGroups as jest.Mock;
 const mockListDms = listDms as jest.Mock;
 const mockCreateDm = createDm as jest.Mock;
+const mockCreateGroup = createGroup as jest.Mock;
 const mockJoinGroup = joinGroup as jest.Mock;
 const mockGetGroupMembers = getGroupMembers as jest.Mock;
 const mockGetPendingWraps = getPendingWraps as jest.Mock;
@@ -322,8 +332,13 @@ describe('loadConversations', () => {
     expect(conversation.contentRetentionDays).toBe(30);
   });
 
-  it('collapses an absent content_retention_days to null, like every other group field', async () => {
-    mockListGroups.mockResolvedValue([GROUP_RESPONSE]);
+  // #923 §0b: the group list is the ONLY writer of this field, and it passes
+  // the server value through unchanged. `null` from the server means "never
+  // expires" (the one value that licenses a media teardown); an ABSENT field
+  // must stay `undefined` ("not loaded", which keeps media) rather than being
+  // collapsed into `null` the way the pre-#923 `?? null` did.
+  it('the group list passes a server null through', async () => {
+    mockListGroups.mockResolvedValue([{ ...GROUP_RESPONSE, contentRetentionDays: null }]);
 
     await loadConversations();
 
@@ -331,13 +346,13 @@ describe('loadConversations', () => {
     expect(conversation.contentRetentionDays).toBeNull();
   });
 
-  it('keeps a null content_retention_days as "never expires"', async () => {
-    mockListGroups.mockResolvedValue([{ ...GROUP_RESPONSE, contentRetentionDays: null }]);
+  it('leaves an absent content_retention_days undefined, never null (#923 §0b)', async () => {
+    mockListGroups.mockResolvedValue([GROUP_RESPONSE]);
 
     await loadConversations();
 
     const conversation = mockSetConversations.mock.calls[0][0][0];
-    expect(conversation.contentRetentionDays).toBeNull();
+    expect(conversation.contentRetentionDays).toBeUndefined();
   });
 
   it('processes group keys from response via processReceivedGroupKey', async () => {
@@ -712,6 +727,52 @@ describe('loadConversations — dissolution cleanup', () => {
     expect(mockDeleteThreads).not.toHaveBeenCalled();
     expect(mockExecuteSync).not.toHaveBeenCalled();
   });
+
+  /**
+   * #923 PR B2: the quarantine table must not outlive the orbit it books
+   * hides for. Its own statement, AFTER the COMMIT, so a failure there cannot
+   * roll the content purge back — and never for a conversation that survives,
+   * which would un-hide rows the pruning pass proved 404.
+   */
+  it("the dissolved-orbit reconcile clears that conversation's rows", async () => {
+    seedConversations({
+      ...STORE_WITH_DM,
+      'dissolved-group': { id: 'dissolved-group', type: 'group' },
+    });
+    mockIsDatabaseInitialized.mockReturnValue(true);
+    mockGetLocalConvIds.mockReturnValue(['g1', 'dm-1', 'dissolved-group', 'orphan']);
+    mockListGroups.mockResolvedValue([GROUP_RESPONSE]); // server only returns g1
+
+    const mockExecuteSync = jest.fn();
+    mockGetDatabase.mockReturnValue({ executeSync: mockExecuteSync });
+
+    await loadConversations();
+
+    // One call per dissolved id, and nothing for the survivors.
+    expect(mockClearQuarantine.mock.calls.map((c) => c[0])).toEqual([
+      'dissolved-group',
+      'orphan',
+    ]);
+    expect(mockClearQuarantine).not.toHaveBeenCalledWith('g1');
+    expect(mockClearQuarantine).not.toHaveBeenCalledWith('dm-1');
+
+    // AFTER the commit: outside the transaction the content purge rode in.
+    const commitIndex = mockExecuteSync.mock.calls.findIndex((c) => c[0] === 'COMMIT');
+    expect(commitIndex).toBeGreaterThanOrEqual(0);
+    expect(mockClearQuarantine.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockExecuteSync.mock.invocationCallOrder[commitIndex],
+    );
+
+    // And nothing at all down the fail-safe branch: with no DM row in the
+    // store the whole pass is skipped, so there is no dissolved set to clear.
+    mockClearQuarantine.mockClear();
+    seedConversations({ g1: { id: 'g1', type: 'group' } });
+    mockGetLocalConvIds.mockReturnValue(['g1', 'dm-1']);
+
+    await loadConversations();
+
+    expect(mockClearQuarantine).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -905,6 +966,49 @@ describe('startDm', () => {
 // ---------------------------------------------------------------------------
 // joinOrbit
 // ---------------------------------------------------------------------------
+
+/**
+ * #923 §0b — the retention contract at the two sites that write a conversation
+ * row with no server retention value in hand.
+ *
+ * `contentRetentionDays === null` is the ONLY value that licenses tearing a
+ * thread's media down, and it must mean "the server says this orbit never
+ * expires content". Both of these paths used to write a placeholder `null`
+ * there, which made a brand-new orbit indistinguishable from a confirmed
+ * never-expires one. The field is now OMITTED, so the row reads `undefined`
+ * ("not loaded" → keep) until the next group list fills it in.
+ *
+ * Asserted with `hasOwnProperty`, not `toBeUndefined`: a present-but-undefined
+ * key would pass the latter while still being a key a spread could carry into a
+ * row that had a real value.
+ */
+describe('§0b retention contract — create and join', () => {
+  it('create leaves contentRetentionDays absent', async () => {
+    mockCreateGroup.mockResolvedValue({ groupId: 'orbit-created' });
+
+    await createOrbit('New Orbit');
+
+    const row = mockUpsertConversation.mock.calls[0][0];
+    expect(row.id).toBe('orbit-created');
+    expect(Object.prototype.hasOwnProperty.call(row, 'contentRetentionDays')).toBe(false);
+  });
+
+  it('join leaves contentRetentionDays absent', async () => {
+    mockJoinGroup.mockResolvedValue({
+      groupId: 'orbit-joined',
+      encryptedName: 'Encrypted Name',
+      memberCount: 2,
+      joinedAt: '2026-05-01T00:00:00Z',
+      inviteEncryptedGroupKey: null,
+    });
+
+    await joinOrbit('ABCD-1234-EFGH-5678-JKMN');
+
+    const row = mockUpsertConversation.mock.calls[0][0];
+    expect(row.id).toBe('orbit-joined');
+    expect(Object.prototype.hasOwnProperty.call(row, 'contentRetentionDays')).toBe(false);
+  });
+});
 
 describe('joinOrbit', () => {
   it('joins with invite code and decrypts v2 invite key', async () => {

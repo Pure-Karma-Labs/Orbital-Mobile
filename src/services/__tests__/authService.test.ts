@@ -259,6 +259,29 @@ jest.mock('../mediaArchiveConfirmService', () => ({
   clearArchiveConfirmState: (...args: unknown[]) => mockClearArchiveConfirmState(...args),
 }));
 
+// #923 PR B2: the four pruning clears the wipe owes, each factory-mocked for
+// the reason the import runner above is — the real modules reach SQLite and
+// the thread list — and so that the wipe's clears are OBSERVABLE.
+const mockClearPrunePasses = jest.fn();
+jest.mock('../threadPrunePass', () => ({
+  clearPrunePasses: (...args: unknown[]) => mockClearPrunePasses(...args),
+}));
+
+const mockClearPruneSession = jest.fn();
+jest.mock('../threadPrune', () => ({
+  clearPruneSession: (...args: unknown[]) => mockClearPruneSession(...args),
+}));
+
+const mockClearMountedThreads = jest.fn();
+jest.mock('../mountedThreadDetails', () => ({
+  clearMountedThreads: (...args: unknown[]) => mockClearMountedThreads(...args),
+}));
+
+const mockClearQuarantine = jest.fn();
+jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
+  clearQuarantine: (...args: unknown[]) => mockClearQuarantine(...args),
+}));
+
 // Mock the whole store module — we just want to verify action calls
 const mockSetUser = jest.fn();
 const mockUpdateProfile = jest.fn();
@@ -1052,6 +1075,20 @@ describe('logout', () => {
 
     expect(mockClearPrefetchState).toHaveBeenCalledTimes(1);
     expect(mockClearArchiveConfirmState).toHaveBeenCalledTimes(1);
+  });
+
+  // #923 PR B2: the pass premises, the session's 404 proofs, the mounted
+  // registry and the quarantine ROWS are all this account's state. The rows
+  // above all hide threads, so they must not outlive the account.
+  it('localWipe clears the prune passes, the prune session, the mounted-detail registry and the quarantine', async () => {
+    await logout();
+
+    expect(mockClearPrunePasses).toHaveBeenCalledTimes(1);
+    expect(mockClearPruneSession).toHaveBeenCalledTimes(1);
+    expect(mockClearMountedThreads).toHaveBeenCalledTimes(1);
+    // The whole table: no conversation argument.
+    expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
+    expect(mockClearQuarantine).toHaveBeenCalledWith();
   });
 
   // #912: the group-key reporter spends one event per (group, outcome) per

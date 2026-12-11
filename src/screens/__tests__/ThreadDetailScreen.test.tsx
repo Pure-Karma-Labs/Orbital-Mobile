@@ -50,6 +50,15 @@ jest.mock('../../hooks/useBlockedSet', () => ({
 // Mutable so a test can render the muted bell (#449).
 let mockMutedTargets: Record<string, string> = {};
 
+/**
+ * `activeThreadId` as the STORE holds it, read imperatively by the unmount
+ * cleanup (#923 P7): the scalar is cleared only while it still names this
+ * screen's thread, so a stacked detail cannot drop P7's backup guard for the
+ * thread underneath it. Defaults to the fixture thread, which is what the
+ * screen itself writes on mount.
+ */
+let mockStoreActiveThreadId: string | null = 'thread-1';
+
 // Mutable so a test can make the thread's conversation a DM or an orbit (#745).
 // Left empty by default: handleSend then reads undefined out of the map and the
 // `dm` tag is omitted entirely.
@@ -100,6 +109,8 @@ jest.mock('../../stores/useAppStore', () => ({
         setViewingConversation: jest.fn(),
         mutedTargets: mockMutedTargets,
         conversations: mockConversations,
+        // #923 P7: read by the unmount cleanup, never by render.
+        activeThreadId: mockStoreActiveThreadId,
         // Read live: a test can mutate this mid-pass to simulate a WebSocket
         // reply landing between the pass start and its terminal page.
         replyIdsByThread: mockStoreReplyIds,
@@ -153,8 +164,14 @@ import {
   NotFoundError,
   QuotaExceededError,
   ServerError,
+  ThreadRowMissingError,
   ValidationError,
 } from '../../services/api/errors';
+import {
+  clearMountedThreads,
+  isThreadMounted,
+  peekMountedThreadCount,
+} from '../../services/mountedThreadDetails';
 import { toggleMute } from '../../services/notificationSettingsSync';
 import { UPLOAD_CANCELLED_MESSAGE } from '../../services/media/uploadCancellation';
 import { makeThread } from '../../testUtils/makeThread';
@@ -171,6 +188,18 @@ const mockLoadThread = jest.fn();
 const mockLoadReplies = jest.fn();
 const mockPostReply = jest.fn();
 const mockReconcileThreadReplies = jest.fn();
+/**
+ * The ONE place that decides what a destructive 404 is (#923 PR B2).
+ *
+ * Mocked at the screen level on purpose: the mode-and-gate split (quarantine
+ * in `on`, store-only in `dry-run`/`off`, store-only for a DM in every mode)
+ * is threadService's own contract and is pinned in its suite. What the SCREEN
+ * owns is the routing — it hands the error over without pre-filtering it, pops
+ * on `true`, falls through on `false`, and does nothing destructive of its own
+ * in any mode. The default implementation below mirrors the real one's class
+ * test so the routing cases stay honest.
+ */
+const mockDismissMissingThreadLocally = jest.fn();
 
 jest.mock('../../services/threadService', () => ({
   loadThread: (...args: unknown[]) => mockLoadThread(...args),
@@ -178,6 +207,8 @@ jest.mock('../../services/threadService', () => ({
   postReply: (...args: unknown[]) => mockPostReply(...args),
   reconcileThreadReplies: (...args: unknown[]) => mockReconcileThreadReplies(...args),
   hydrateRepliesFromLocal: jest.fn(),
+  dismissMissingThreadLocally: (...args: unknown[]) =>
+    mockDismissMissingThreadLocally(...args),
 }));
 
 const mockUploadMediaBatch = jest.fn();
@@ -463,6 +494,14 @@ function applyDefaultMocks(): void {
   mockContacts = {};
   mockIsFocused = true;
   mockKeyGenerations = {};
+  mockStoreActiveThreadId = 'thread-1';
+  // #923 P7: a module-level registry, so a renderer a test discarded without
+  // unmounting would otherwise shield its thread for the rest of the file.
+  clearMountedThreads();
+  // Mirrors the real decision: ONLY the narrow subclass is a missing row.
+  mockDismissMissingThreadLocally.mockImplementation(
+    (_threadId: string, e: unknown) => e instanceof ThreadRowMissingError,
+  );
   // The guard mock has no implementation — clearAllMocks() above already resets
   // its call history. Explicitly clear in case a test overrides its behaviour.
   mockUsePreventRemove.mockReset();
@@ -4106,20 +4145,35 @@ describe('ThreadDetailScreen — top-bar title', () => {
  */
 describe('ThreadDetailScreen — NotFound (#923)', () => {
   const mockRemoveThread = jest.fn();
+  const mockMarkThreadViewed = jest.fn();
 
-  function seedStore(withThread: boolean): void {
+  /**
+   * The store as this suite sees it. `threads` is handed in explicitly because
+   * the screen's body branch, its footer and its dismissal all read it: a
+   * dismissal whose quarantine write never reached disk hides NOTHING, so the
+   * entity surviving the dismissal is a real state and the one the
+   * "Be the first to reply" flash came from.
+   */
+  function seedStore(
+    opts: {
+      threads?: Record<string, Thread>;
+      replies?: Record<string, (typeof fakeReplies)[number]>;
+      replyIdsByThread?: Record<string, string[]>;
+    } = {},
+  ): void {
+    const threads = opts.threads ?? {};
     const storesMock = jest.requireMock('../../stores') as { useThreads: jest.Mock };
     storesMock.useThreads.mockReturnValue({
-      threads: withThread ? { 'thread-1': fakeThread } : {},
-      threadIdsByConversation: withThread ? { 'group-1': ['thread-1'] } : {},
-      replies: {},
-      replyIdsByThread: {},
-      activeThreadId: withThread ? 'thread-1' : null,
+      threads,
+      threadIdsByConversation: { 'group-1': Object.keys(threads) },
+      replies: opts.replies ?? {},
+      replyIdsByThread: opts.replyIdsByThread ?? {},
+      activeThreadId: Object.keys(threads)[0] ?? null,
       setThreads: jest.fn(),
       upsertThread: jest.fn(),
       removeThread: mockRemoveThread,
       setActiveThread: mockSetActiveThread,
-      markThreadViewed: jest.fn(),
+      markThreadViewed: mockMarkThreadViewed,
       setReplies: jest.fn(),
       appendReplies: jest.fn(),
       upsertReply: jest.fn(),
@@ -4130,9 +4184,47 @@ describe('ThreadDetailScreen — NotFound (#923)', () => {
     });
   }
 
+  /** Every string this tree renders, for the copy assertions. */
+  function texts(renderer: ReactTestRenderer): string[] {
+    return renderer.root
+      .findAllByType('Text' as unknown as React.ComponentType)
+      .map((node) => node.props.children)
+      .filter((c): c is string => typeof c === 'string');
+  }
+
+  /**
+   * HOST nodes only: RN's `View` is a composite that forwards its props to a
+   * host `View`, so an unfiltered `findAll` reports every neutral body twice.
+   */
+  function dismissingBodies(renderer: ReactTestRenderer): ReactTestInstance[] {
+    return renderer.root.findAll(
+      (n) => typeof n.type === 'string' && n.props.testID === 'thread-dismissing-body',
+    );
+  }
+
+  /** Pull the list down, then let the load settle. */
+  async function pullToRefresh(renderer: ReactTestRenderer): Promise<void> {
+    const list = renderer.root.findAll(
+      (n) => typeof n.type === 'string' && n.props.refreshControl != null,
+    );
+    expect(list.length).toBeGreaterThan(0);
+    await act(async () => {
+      await list[0].props.refreshControl.props.onRefresh();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
   beforeEach(() => {
     mockRemoveThread.mockClear();
-    seedStore(false);
+    mockMarkThreadViewed.mockClear();
+    // `clearAllMocks()` keeps implementations, and the cases below install one
+    // on each of these; a leaked `canGoBack: false` would silently disarm the
+    // pop for every later case. `goBack` carries no implementation of its own
+    // (it is a bare `jest.fn()`), so resetting it restores the original state;
+    // `canGoBack` is only re-pointed at its default.
+    mockNavigation.goBack.mockReset();
+    mockNavigation.canGoBack.mockReturnValue(true);
+    seedStore();
   });
 
   afterEach(() => {
@@ -4158,38 +4250,93 @@ describe('ThreadDetailScreen — NotFound (#923)', () => {
     });
   });
 
-  it('removes the stale row and navigates back when the load 404s', async () => {
-    mockLoadThread.mockRejectedValueOnce(new NotFoundError());
+  it("a 404 hides the thread and pops in 'on' mode, and stays store-only in dry-run", async () => {
+    // Both modes, one screen path: `dismissMissingThreadLocally` answers
+    // `true` in each (it HANDLED the error), and the hide-vs-store-only split
+    // happens inside it — pinned in threadService's suite. What this case
+    // pins is that the screen delegates the whole decision, pops on `true`,
+    // and performs no store removal of its own in EITHER mode, which is what
+    // keeps dry-run's write list exhaustive.
+    const error = new ThreadRowMissingError();
+    mockLoadThread.mockRejectedValueOnce(error);
+
+    // A microtask sentinel: an `await` anywhere between the dismissal and the
+    // pop would let this resolve first, and the pop would land in a later
+    // turn — after a navigation the member started in between could have.
+    let microtaskDrained = false;
+    let popSawDrainedMicrotask: boolean | null = null;
+    mockDismissMissingThreadLocally.mockImplementation((_id: string, e: unknown) => {
+      if (!(e instanceof ThreadRowMissingError)) return false;
+      queueMicrotask(() => {
+        microtaskDrained = true;
+      });
+      return true;
+    });
+    mockNavigation.goBack.mockImplementation(() => {
+      popSawDrainedMicrotask = microtaskDrained;
+    });
 
     const renderer = await renderScreen();
 
-    expect(mockRemoveThread).toHaveBeenCalledWith('thread-1');
+    // The ERROR is handed over, not a pre-filtered boolean: exactly one place
+    // in the app decides what a destructive 404 is.
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalledWith('thread-1', error);
     expect(mockNavigation.goBack).toHaveBeenCalledTimes(1);
+    expect(popSawDrainedMicrotask).toBe(false);
+    // The screen never writes the removal itself, in any mode.
+    expect(mockRemoveThread).not.toHaveBeenCalled();
     // ...and NOT the retry-inviting error copy: there is nothing to retry.
-    const texts = renderer.root
-      .findAllByType('Text' as unknown as React.ComponentType)
-      .map((node) => node.props.children)
-      .filter((c): c is string => typeof c === 'string');
-    expect(texts).not.toContain('Could not load thread');
+    expect(texts(renderer)).not.toContain('Could not load thread');
   });
 
-  it('shows the error copy instead when the stack has nowhere to go', async () => {
-    // A cold-start deep link or a notification open: this screen IS the
-    // stack. The removal still stands, but a dismissal that cannot pop has
-    // to fall through to the error path — reporting it handled left a blank
-    // body with no copy and no way out (#923 review).
-    mockLoadThread.mockRejectedValueOnce(new NotFoundError());
-    mockNavigation.canGoBack.mockReturnValueOnce(false);
+  it('a non-thread-row 404 does not dismiss', async () => {
+    // `loadThread` wraps the thread call ALONE in `ThreadRowMissingError`; a
+    // bare `NotFoundError` is the group-key leg or the replies leg, and
+    // neither is evidence that the thread row is gone. The screen still asks
+    // — it must not pre-filter — and takes the error path on `false`.
+    const error = new NotFoundError();
+    mockLoadThread.mockRejectedValueOnce(error);
 
     const renderer = await renderScreen();
 
-    expect(mockRemoveThread).toHaveBeenCalledWith('thread-1');
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalledWith('thread-1', error);
     expect(mockNavigation.goBack).not.toHaveBeenCalled();
-    const texts = renderer.root
-      .findAllByType('Text' as unknown as React.ComponentType)
-      .map((node) => node.props.children)
-      .filter((c): c is string => typeof c === 'string');
-    expect(texts).toContain('Could not load thread');
+    expect(mockRemoveThread).not.toHaveBeenCalled();
+    expect(texts(renderer)).toContain('Could not load thread');
+  });
+
+  it('a 404 with nothing to pop back to returns false', async () => {
+    // A cold-start deep link or a notification open: this screen IS the
+    // stack. The dismissal still stands, but a dismissal that cannot pop has
+    // to fall through to the error path — reporting it handled left a blank
+    // body with no copy and no way out (#923 review). The dismissing body
+    // must not pre-empt that copy either, which is why it is ordered after
+    // the `error` branch.
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    mockNavigation.canGoBack.mockReturnValue(false);
+
+    const renderer = await renderScreen();
+
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalled();
+    expect(mockNavigation.goBack).not.toHaveBeenCalled();
+    expect(texts(renderer)).toContain('Could not load thread');
+    expect(dismissingBodies(renderer)).toHaveLength(0);
+  });
+
+  it('a 404 with nothing to pop back to shows the copy even if the row survives', async () => {
+    // The entity does not always leave with the dismissal: a quarantine write
+    // that never reached disk hides nothing, deliberately. Combined with a
+    // cold-start deep link that is the one place where the neutral body would
+    // be the WHOLE screen — blank, no copy, nowhere to go.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    mockNavigation.canGoBack.mockReturnValue(false);
+
+    const renderer = await renderScreen();
+
+    expect(mockNavigation.goBack).not.toHaveBeenCalled();
+    expect(texts(renderer)).toContain('Could not load thread');
+    expect(dismissingBodies(renderer)).toHaveLength(0);
   });
 
   it('leaves every other failure on its existing path', async () => {
@@ -4199,11 +4346,7 @@ describe('ThreadDetailScreen — NotFound (#923)', () => {
 
     expect(mockRemoveThread).not.toHaveBeenCalled();
     expect(mockNavigation.goBack).not.toHaveBeenCalled();
-    const texts = renderer.root
-      .findAllByType('Text' as unknown as React.ComponentType)
-      .map((node) => node.props.children)
-      .filter((c): c is string => typeof c === 'string');
-    expect(texts).toContain('Could not load thread');
+    expect(texts(renderer)).toContain('Could not load thread');
   });
 
   it('a group-key failure is still a key verdict, not a removal', async () => {
@@ -4213,28 +4356,223 @@ describe('ThreadDetailScreen — NotFound (#923)', () => {
 
     await renderScreen();
 
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalledWith('thread-1', e);
     expect(mockRemoveThread).not.toHaveBeenCalled();
     expect(mockNavigation.goBack).not.toHaveBeenCalled();
   });
 
   it('takes the same exit when a pull-to-refresh 404s', async () => {
-    seedStore(true);
+    seedStore({ threads: { 'thread-1': fakeThread } });
     mockLoadThread.mockResolvedValue(fakeThread);
     mockLoadReplies.mockResolvedValue({ replies: [], newIdCount: 0, hasMore: false });
     const renderer = await renderScreen();
-    expect(mockRemoveThread).not.toHaveBeenCalled();
+    expect(mockDismissMissingThreadLocally).not.toHaveBeenCalled();
 
-    mockLoadThread.mockRejectedValueOnce(new NotFoundError());
-    const list = renderer.root.findAll(
-      (n) => typeof n.type === 'string' && n.props.refreshControl != null,
-    );
-    expect(list.length).toBeGreaterThan(0);
-    await act(async () => {
-      await list[0].props.refreshControl.props.onRefresh();
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const error = new ThreadRowMissingError();
+    mockLoadThread.mockRejectedValueOnce(error);
+    await pullToRefresh(renderer);
+
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalledWith('thread-1', error);
+    expect(mockNavigation.goBack).toHaveBeenCalled();
+  });
+
+  // -------------------------------------------------------------------------
+  // The dismissing ref: no flash on the way out (#923 PR B2)
+  // -------------------------------------------------------------------------
+
+  describe('no EmptyReplies flash while dismissing', () => {
+    /**
+     * Why this is reachable at all: the STORE paints first. The member taps a
+     * row this device still lists, the cached thread renders out of the store
+     * immediately (`hydrateRepliesFromLocal` and the entity are both local),
+     * and the 404 only lands a moment later — with the entity still in the
+     * store, because a quarantine write that never reached disk hides
+     * nothing. Without the ref, that moment is a headerless list under "Be
+     * the first to reply", for a thread the server has already dropped.
+     */
+    it('for a thread that has replies', async () => {
+      seedStore({
+        threads: { 'thread-1': fakeThread },
+        replies: { 'reply-1': fakeReplies[0] },
+        replyIdsByThread: { 'thread-1': ['reply-1'] },
+      });
+      mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+
+      const renderer = await renderScreen();
+
+      expect(mockNavigation.goBack).toHaveBeenCalled();
+      expect(dismissingBodies(renderer)).toHaveLength(1);
+      // The rows go with the body: the thread is on its way out, and its
+      // replies are no more real than it is.
+      expect(texts(renderer)).not.toContain('First reply content');
     });
 
-    expect(mockRemoveThread).toHaveBeenCalledWith('thread-1');
+    it('for a thread that has none', async () => {
+      seedStore({ threads: { 'thread-1': fakeThread } });
+      mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+
+      const renderer = await renderScreen();
+
+      expect(mockNavigation.goBack).toHaveBeenCalled();
+      expect(dismissingBodies(renderer)).toHaveLength(1);
+      expect(texts(renderer)).not.toContain('Be the first to reply');
+    });
+
+    it('but the footer is still there for a thread that loads', async () => {
+      // The control for the two cases above: the same store, no 404. Without
+      // it, "does not contain the copy" could pass for any reason at all.
+      seedStore({ threads: { 'thread-1': fakeThread } });
+      mockLoadThread.mockResolvedValue(fakeThread);
+
+      const renderer = await renderScreen();
+
+      expect(dismissingBodies(renderer)).toHaveLength(0);
+      expect(texts(renderer)).toContain('Be the first to reply');
+    });
+  });
+
+  it('unmount does not re-create threadLastViewedAt', async () => {
+    // The cleanup's `markThreadViewed` normally captures replies that
+    // streamed in while the member was reading. For a thread this screen just
+    // dismissed it would write a fresh `threadLastViewedAt` entry — persisted
+    // state keyed on a row nothing will ever read again.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    const renderer = await renderScreen();
     expect(mockNavigation.goBack).toHaveBeenCalled();
+
+    const onMount = mockMarkThreadViewed.mock.calls.length;
+    expect(onMount).toBeGreaterThan(0);
+    await act(async () => {
+      renderer.unmount();
+    });
+    currentRenderer = null; // already unmounted — keep afterEach from double-unmounting
+
+    expect(mockMarkThreadViewed.mock.calls.length).toBe(onMount);
+  });
+
+  it('stacked details keep the ref-count', async () => {
+    // P7's primary guard. Two things it has to survive: a params-in-place
+    // switch (A -> B on ONE instance, where the release of A and the retain of
+    // B happen in the same commit) and a second instance of the same thread
+    // going away. Either one getting this wrong would let the prune destroy a
+    // row a mounted screen is still rendering.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockResolvedValue(fakeThread);
+
+    const first = await renderScreen();
+    expect(peekMountedThreadCount('thread-1')).toBe(1);
+
+    await updateScreen(first, { threadId: 'thread-2' });
+    expect(peekMountedThreadCount('thread-1')).toBe(0);
+    expect(peekMountedThreadCount('thread-2')).toBe(1);
+
+    let second!: ReactTestRenderer;
+    await act(async () => {
+      second = create(screenElement({ threadId: 'thread-2' }));
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(peekMountedThreadCount('thread-2')).toBe(2);
+
+    await act(async () => {
+      second.unmount();
+    });
+
+    // The first screen is still showing thread-2, so it stays held.
+    expect(peekMountedThreadCount('thread-2')).toBe(1);
+    expect(isThreadMounted('thread-2')).toBe(true);
+  });
+
+  it('a deep link back to the just-dismissed id renders normally once it is a different screen instance', async () => {
+    // The dismissing ref is per-INSTANCE state, never module-level: a thread
+    // that 404s today can be restored by a later 200 (a quarantine is
+    // reversible), and the next open must be an ordinary open.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    const first = await renderScreen();
+    expect(dismissingBodies(first)).toHaveLength(1);
+    await act(async () => {
+      first.unmount();
+    });
+    currentRenderer = null;
+
+    mockLoadThread.mockResolvedValue(fakeThread);
+    const second = await renderScreen();
+
+    expect(dismissingBodies(second)).toHaveLength(0);
+    expect(texts(second)).toContain('Be the first to reply');
+  });
+
+  it('a params switch after a failed dismissal renders the new thread', async () => {
+    // Why the ref holds an ID and not a flag. With nothing to pop back to the
+    // screen STAYS, and the member can navigate it params-in-place to another
+    // thread; a boolean would keep that thread's body blank and its
+    // `markThreadViewed` skipped for as long as the instance lived.
+    const thread2 = makeThread({
+      ...fakeThread,
+      id: 'thread-2',
+      title: 'Second thread',
+    });
+    seedStore({ threads: { 'thread-1': fakeThread, 'thread-2': thread2 } });
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    mockNavigation.canGoBack.mockReturnValue(false);
+
+    const renderer = await renderScreen();
+    expect(mockNavigation.goBack).not.toHaveBeenCalled();
+    // The dismissal stands and the screen stays, on the error copy.
+    expect(texts(renderer)).toContain('Could not load thread');
+
+    mockLoadThread.mockResolvedValue(thread2);
+    await updateScreen(renderer, { threadId: 'thread-2' });
+
+    expect(dismissingBodies(renderer)).toHaveLength(0);
+    const afterSwitch = mockMarkThreadViewed.mock.calls.filter(
+      (c) => c[0] === 'thread-2',
+    ).length;
+    expect(afterSwitch).toBeGreaterThan(0);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    currentRenderer = null;
+
+    // The unmount skip is for the DISMISSED thread only.
+    expect(
+      mockMarkThreadViewed.mock.calls.filter((c) => c[0] === 'thread-2').length,
+    ).toBe(afterSwitch + 1);
+  });
+
+  it('the unmount clear leaves another screen activeThreadId alone', async () => {
+    // A stacked detail: B is on top and owns the scalar, so A's unmount must
+    // not clear it — that would drop P7's backup guard for the thread B is
+    // rendering.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockResolvedValue(fakeThread);
+    mockStoreActiveThreadId = 'thread-2';
+    const renderer = await renderScreen();
+
+    mockSetActiveThread.mockClear();
+    await act(async () => {
+      renderer.unmount();
+    });
+    currentRenderer = null;
+
+    expect(mockSetActiveThread).not.toHaveBeenCalledWith(null);
+  });
+
+  it('the unmount clear still fires for its own thread', async () => {
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockResolvedValue(fakeThread);
+    const renderer = await renderScreen();
+
+    mockSetActiveThread.mockClear();
+    await act(async () => {
+      renderer.unmount();
+    });
+    currentRenderer = null;
+
+    expect(mockSetActiveThread).toHaveBeenCalledWith(null);
   });
 });

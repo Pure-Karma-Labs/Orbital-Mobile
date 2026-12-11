@@ -89,7 +89,7 @@ import {
 import { fulfillPendingWraps } from '../conversationService';
 import { classifyImportCryptoError, openImportKeySession } from '../crypto/importCrypto';
 import { captureError } from '../telemetry';
-import { loadThreadsForGroup } from '../threadService';
+import { loadThreadsForGroup, restoreQuarantinedThreads } from '../threadService';
 import {
   isArchiveCancellation,
   openArchiveSession,
@@ -1889,6 +1889,19 @@ async function submitClaimedBatch(r: ActiveRun, batch: readonly BuiltImportItem[
         items: batch.map((b) => b.wire),
       });
       const mapped = mapBatchResults(batch, response.results);
+
+      // RESTORE SEAM (#923 PR B2): a `duplicate` carries the thread the server
+      // resolved this item to, which is proof that thread exists server-side —
+      // the one thing a quarantine (a local hide behind a 404) says it does
+      // not. Never-hidden ids cost a `Set.size` check and no query.
+      const duplicateThreadIds: string[] = [];
+      for (const result of mapped.applied) {
+        if (result.status === 'duplicate' && typeof result.threadId === 'string') {
+          duplicateThreadIds.push(result.threadId);
+        }
+      }
+      if (duplicateThreadIds.length > 0) restoreQuarantinedThreads(duplicateThreadIds);
+
       const applied = applyBatchOutcome(r.jobId, mapped.applied, workGuard(r));
       if (applied.kind === 'cancelled') return 'stop';
 

@@ -63,7 +63,7 @@ describe('runMigrations', () => {
       if (sql === 'PRAGMA user_version') {
         // The CURRENT head version: this case is "nothing left to run", so it
         // has to move with every new migration.
-        return { rows: [{ user_version: 11 }], rowsAffected: 0 };
+        return { rows: [{ user_version: 12 }], rowsAffected: 0 };
       }
       return { rows: [], rowsAffected: 0 };
     });

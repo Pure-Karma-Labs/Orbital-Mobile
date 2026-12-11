@@ -24,32 +24,54 @@ import { generateUUID } from '../utils/uuid';
 import { isValidTimestamp, maxTimestamp } from '../utils/threadActivity';
 import { base64ToArrayBuffer } from './crypto/utils';
 import { getMedia, saveMedia, getThreadLevelMedia, getMediaForReply, getMediaForThreadReplies, updateMediaParent } from '../database/repositories/mediaRepository';
-import { saveThread as dbSaveThread, saveThreadBatch, getRecentThreadsForConversation, getThreadsByIds, getThread as dbGetThread } from '../database/repositories/threadRepository';
+import { saveThread as dbSaveThread, saveThreadBatch, getRecentThreadsForConversation, getThreadsByIds, getThread as dbGetThread, getThreadIdsForConversation, getThreadPruneFacts } from '../database/repositories/threadRepository';
 import { saveReply as dbSaveReply, saveReplyBatch, getRepliesForThread, deleteReply as dbDeleteReply } from '../database/repositories/replyRepository';
 import { mediaRowToItem } from '../database/repositories/mediaMapper';
 import { isDatabaseInitialized } from '../database/connection';
 import { isBlockedAuthor } from './media/exportAccess';
-import { ApiError, BlockedRecipientError, ValidationError } from './api/errors';
+import { ApiError, BlockedRecipientError, NotFoundError, ThreadRowMissingError, ValidationError } from './api/errors';
 import {
   applyWalkPage,
   beginWalkPage,
   clearWalkInflight,
   discardWalkPage,
   failWalkPage,
+  forgetWalkIds,
   getWalkInflight,
   hasWalkedTail,
   isWalkCurrent,
   leaveWalk,
   noteInvalidCursor,
   openWalk,
+  peekWalk,
   refreshWalk,
   reopenWalk,
   setWalkInflight,
   walkHasMore,
 } from './threadListWalk';
+import {
+  armPrunePass,
+  ensurePassBlockedIds,
+  forgetPassCandidates,
+  notePassPage,
+  peekPrunePass,
+  resolveConfirmableIds,
+  resolvePruneRetention,
+  revalidatePass,
+  selectPruneCandidates,
+  voidPrunePass,
+} from './threadPrunePass';
+import { runConfirmAndPrune } from './threadPrune';
+import { isThreadMounted } from './mountedThreadDetails';
+import { PRUNE_MODE } from '../config/pruneMode';
+import {
+  getQuarantinedIdSet,
+  quarantineThread,
+  unquarantineThreads,
+} from '../database/repositories/threadQuarantineRepository';
 import { deriveBlockedDmPeer } from '../utils/dmPeer';
 import { resolveMediaPath } from './media/mediaPaths';
-import { teardownLocalMedia } from './media/mediaTeardown';
+import { teardownMediaIds } from './media/mediaTeardown';
 import type { ImportSource } from './metaImport/types';
 import type { LoadMoreResult } from './threadListWalk';
 import type { Thread, Reply, MediaItem } from '../types/store';
@@ -106,6 +128,81 @@ function safeDbGetThreadsByIds(ids: readonly string[]): Map<string, Thread> {
 }
 
 /**
+ * Put rows a quarantine restore brought back on screen again (#923 PR B2).
+ *
+ * `unquarantineThreads` only clears the DB flag; the row was hidden with a
+ * NARROW store purge, so its entity and its place in the conversation's id list
+ * are what have to come back. Replies, the reply index, the read watermark and
+ * every media row were never touched by a hide, which is what makes a restore
+ * free.
+ *
+ * A conversation whose id list is ABSENT from the store gets the entity only,
+ * never a new list key: `undefined` there means "never loaded in this session"
+ * and the WS `import_completed` handler reads it that way, so creating the key
+ * would turn a restore into a list refetch for a list nobody is looking at.
+ */
+function relistRestoredThreads(ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  const rows = [...safeDbGetThreadsByIds(ids).values()];
+  if (rows.length === 0) return;
+
+  const store = getStoreActions();
+  const lists = store.threadIdsByConversation;
+  const listed = new Map<string, Thread[]>();
+  const entityOnly: Thread[] = [];
+  for (const row of rows) {
+    if (lists[row.conversationId] === undefined) {
+      entityOnly.push(row);
+      continue;
+    }
+    const group = listed.get(row.conversationId);
+    if (group === undefined) listed.set(row.conversationId, [row]);
+    else group.push(row);
+  }
+
+  if (entityOnly.length > 0) store.cacheThreadEntities(entityOnly);
+  // Additive, and never authoritative about recency: a cached row is not a
+  // server answer. One `set()` per conversation, which in practice is one.
+  for (const [conversationId, group] of listed) {
+    store.mergeThreads(conversationId, group);
+  }
+}
+
+/**
+ * THE ONE RESTORE (#923 PR B2): un-hide these ids, and re-list exactly the ones
+ * that were actually hidden.
+ *
+ * Called from every seam that is evidence a thread is alive — a raw id any list
+ * page served, a 200 from the confirmation stage, a successful `loadThread`, a
+ * reply applied to its parent, the WS `new_thread` / `new_reply` handlers, and
+ * an import batch resolving an imported item to an existing thread. Un-hiding
+ * is never destructive, so it runs in EVERY mode, `off` included: a build that
+ * drops back from `on` must still be able to give rows back.
+ *
+ * Costs a `Set.size` check when nothing is quarantined (the common case, and
+ * the reason this is safe on the page-apply path). `unquarantineThreads`
+ * returns the ids it actually restored, never the input, so a no-op cannot
+ * cause a store write.
+ */
+export function restoreQuarantinedThreads(ids: readonly string[]): string[] {
+  if (ids.length === 0) return [];
+  let restored: string[];
+  try {
+    restored = unquarantineThreads(ids);
+  } catch (e) {
+    // The repository already fails open; this is the belt for a throw it never
+    // makes, because a restore must not be able to fail a caller's success path.
+    if (__DEV__) {
+      console.warn('[restoreQuarantinedThreads] failed:', e instanceof Error ? e.message : e);
+    }
+    return [];
+  }
+  if (restored.length === 0) return [];
+  relistRestoredThreads(restored);
+  return restored;
+}
+
+/**
  * The author of a thread as far as THIS DEVICE knows: store first, then the
  * guarded SQLite read, else `null` (#897).
  *
@@ -154,6 +251,12 @@ export function applyReplyToParentThread(
     if (__DEV__) console.warn('[applyReplyToParentThread] ignored unparseable reply timestamp');
     return;
   }
+
+  // RESTORE SEAM (#923 PR B2), BEFORE the upsert: a reply on this thread is
+  // evidence the thread is alive. Running it first means the upsert below lands
+  // on an un-hidden row rather than re-listing a row the exclusion Set would
+  // still hide on the next hydrate or search.
+  restoreQuarantinedThreads([threadId]);
 
   const parent = getStoreActions().threads[threadId] ?? safeDbGetThread(threadId);
   if (parent) {
@@ -277,6 +380,19 @@ const processedMediaIds = new Set<string>();
 /** Clear the session-level dedup set. Call on logout to prevent stale entries. */
 export function clearProcessedMediaIds(): void {
   processedMediaIds.clear();
+}
+
+/**
+ * Drop ids from the session-level dedup set (#923 PR B2).
+ *
+ * Called with the media ids a prune tore down. The set is "already processed in
+ * this session", so leaving a destroyed id in it would make a later
+ * `processMediaMetadata` for the same media — a re-import, or a thread the
+ * server serves again — re-seed NOTHING: the row and the file are gone and the
+ * dedup set says there is nothing to do.
+ */
+export function forgetProcessedMediaIds(mediaIds: readonly string[]): void {
+  for (const id of mediaIds) processedMediaIds.delete(id);
 }
 
 /**
@@ -909,7 +1025,14 @@ const NOT_AN_IMPORT: ImportDisplay = { isImport: false, importSource: null, enve
  */
 type ConversationGate = 'orbit' | 'not-orbit' | 'unknown';
 
-function conversationGate(groupId: string): ConversationGate {
+/**
+ * EXPORTED for the pruning pass (#923 PR B2): P1 is the same question the
+ * import gate asks, and the two must never be able to drift apart. The pass
+ * module re-declares the TYPE structurally rather than importing it, so that
+ * "the pass never imports threadService" stays mechanically checkable; the
+ * ANSWER is always this function's.
+ */
+export function conversationGate(groupId: string): ConversationGate {
   const conversation = getStoreActions().conversations[groupId];
   if (conversation === undefined) return 'unknown';
   return conversation.type === 'group' ? 'orbit' : 'not-orbit';
@@ -1189,10 +1312,37 @@ interface ThreadPageResult {
   /** Ids this page ADDED to the conversation's list. */
   newIdCount: number;
   /**
+   * The MINIMUM finite mapped `createdAt` this page served, or `null` when it
+   * served none (an empty page, or one whose every row carried an unparseable
+   * date). `null` leaves the pass's boundary untouched — it is never read as
+   * "the range starts at zero", which would make the lower fence vacuous.
+   */
+  lowestCreatedAt: number | null;
+  /** The MAXIMUM finite mapped `createdAt`; `null` on the same terms. */
+  highestCreatedAt: number | null;
+  /**
    * True when nothing was applied because the page went stale: the blocked set
    * moved under it (#906), or the walk it belongs to was superseded (#923).
    */
   discarded: boolean;
+}
+
+/** The min/max of the finite `createdAt` values on one mapped page (#923). */
+function createdAtBounds(threads: readonly Thread[]): {
+  lowestCreatedAt: number | null;
+  highestCreatedAt: number | null;
+} {
+  let lowest: number | null = null;
+  let highest: number | null = null;
+  for (const thread of threads) {
+    const at = thread.createdAt;
+    // A NaN from an unparseable server date must not become a bound: it would
+    // compare false everywhere and poison both ends of the range proof.
+    if (!Number.isFinite(at)) continue;
+    if (lowest === null || at < lowest) lowest = at;
+    if (highest === null || at > highest) highest = at;
+  }
+  return { lowestCreatedAt: lowest, highestCreatedAt: highest };
 }
 
 /**
@@ -1330,9 +1480,20 @@ async function fetchAndApplyThreadPage(
       nextCursor: response.nextCursor,
       totalCount,
       newIdCount: 0,
+      // A discarded page proves nothing about the range: nothing was applied,
+      // so the pass's boundaries must not move.
+      lowestCreatedAt: null,
+      highestCreatedAt: null,
       discarded: true,
     };
   }
+
+  // RESTORE SEAM (#923 PR B2). Every raw id the server just served is evidence
+  // that the thread is alive, so a hidden row is un-hidden here — BEFORE the
+  // recency fallback read below and before the store write, so neither reads a
+  // row that is about to come back. Gated on the session Set, so the common
+  // case (nothing quarantined) costs one `Set.size` check and no query.
+  restoreQuarantinedThreads(rawIds);
 
   // ONE batched read for every row the store does not already hold, instead of
   // a statement per row inside the loop (#923).
@@ -1380,6 +1541,7 @@ async function fetchAndApplyThreadPage(
     nextCursor: response.nextCursor,
     totalCount,
     newIdCount,
+    ...createdAtBounds(threads),
     discarded: false,
   };
 }
@@ -1423,6 +1585,11 @@ export async function loadThreadsForGroup(
     if (keepIds !== null) getStoreActions().trimThreadsToHead(groupId, keepIds);
   }
 
+  // Everything the pruning pass may reason from, captured BEFORE the request
+  // (#923 PR B2). A throw discards the whole frame with it, which is the
+  // point: the snapshot is only valid for the page it was taken for.
+  const armInput = keepTail ? null : capturePruneArmInput(groupId);
+
   const page = await fetchAndApplyThreadPage(
     groupId,
     { sort: 'activity_desc' },
@@ -1431,8 +1598,12 @@ export async function loadThreadsForGroup(
 
   if (keepTail) {
     refreshWalk(groupId, { ids: page.rawIds, totalCount: page.totalCount });
+    // A MERGE head teaches the pass its raw ids and nothing else: its
+    // `hasMore` describes the `activity_desc` head, not the `created_desc`
+    // walk, so it may neither complete the pass nor move its range.
+    notePassPage(groupId, { rawIds: page.rawIds });
   } else {
-    openWalk(groupId, {
+    const epoch = openWalk(groupId, {
       ids: page.rawIds,
       hasMore: page.hasMore,
       // The head cursor is a CAPABILITY probe, never a position: it is bound
@@ -1441,6 +1612,19 @@ export async function loadThreadsForGroup(
       hasCursor: typeof page.nextCursor === 'string' && page.nextCursor.length > 0,
       totalCount: page.totalCount,
     });
+    // After `openWalk`, so the pass is keyed by the epoch this page created.
+    if (armInput !== null) {
+      armPrunePass(groupId, {
+        ...armInput,
+        epoch,
+        headRawIds: page.rawIds,
+        complete: !page.hasMore,
+      });
+      // Only a COMPLETE head arms a run. With more pages to come the range
+      // proof cannot hold yet, and running would spend a blocked-list request
+      // to learn that.
+      if (!page.hasMore) schedulePrune(groupId, page.rawIds[0] ?? null);
+    }
   }
 
   return page.threads;
@@ -1530,6 +1714,10 @@ async function runWalkPage(
     if (!isWalkCurrent(groupId, epoch)) return superseded();
     if (e instanceof ValidationError && e.reason === 'INVALID_CURSOR') {
       if (noteInvalidCursor(groupId) === 'stop') {
+        // Paging stopped for the rest of this viewing, so the walk's coverage
+        // is frozen short of wherever it was heading: the pass's premises can
+        // no longer be completed and it must not act on what it has.
+        voidPrunePass(groupId);
         return { status: 'unsupported', newIdCount: 0, hasMore: false };
       }
       const keepIds = reopenWalk(groupId);
@@ -1548,6 +1736,9 @@ async function runWalkPage(
 
   if (page.discarded) {
     discardWalkPage(groupId);
+    // Nothing was applied, and the reason it was not (a block that landed
+    // mid-request) is also a reason to distrust the premises already gathered.
+    voidPrunePass(groupId);
     return { status: 'skipped', newIdCount: 0, hasMore: walkHasMore(groupId) };
   }
 
@@ -1557,6 +1748,21 @@ async function runWalkPage(
     nextCursor: page.nextCursor,
     totalCount: page.totalCount,
   });
+
+  // After `applyWalkPage`: an applied page is the only thing that widens a
+  // pass's coverage, and the bounds ACCUMULATE (the walk is contiguous
+  // downward, so the union of applied pages is the true coverage).
+  notePassPage(groupId, {
+    rawIds: page.rawIds,
+    complete: !page.hasMore,
+    lowestCreatedAt: page.lowestCreatedAt,
+    highestCreatedAt: page.highestCreatedAt,
+  });
+
+  // DETACHED (rev. 5 blocker 2): scheduled, never awaited. The control id is
+  // one THIS page served, so the confirmation stage can prove the detail route
+  // is answering normally before it trusts any 404.
+  schedulePrune(groupId, page.rawIds[0] ?? null);
 
   return {
     status: 'loaded',
@@ -1573,9 +1779,314 @@ async function runWalkPage(
  * come back from the local hydrate and from the next walk.
  */
 export function leaveThreadList(groupId: string): void {
+  // The pass dies with the walk anyway (its epoch can never be re-issued), but
+  // voiding it explicitly is what stops a detached runner that is mid-await
+  // from doing any further work for a list nobody is looking at.
+  voidPrunePass(groupId);
   const keepIds = leaveWalk(groupId);
   if (keepIds === null) return;
   getStoreActions().trimThreadsToHead(groupId, keepIds);
+}
+
+// ---------------------------------------------------------------------------
+// §5 — the pruning pass's orchestration (#923 PR B2)
+//
+// This service decides WHEN a pass may run and WHAT it may reason from. It
+// computes no predicates (threadPrunePass) and destroys nothing itself
+// (threadPrune): the two halves are deliberately in modules that cannot import
+// this one, so "the pass never reads the service's state behind its back"
+// stays mechanically true.
+// ---------------------------------------------------------------------------
+
+/** What `armPrunePass` needs, captured before a head request goes out. */
+interface PruneArmCapture {
+  gate: ConversationGate;
+  userId: string | null;
+  candidateIds: string[];
+  blockedGeneration: number;
+  retention: 'keep' | 'teardown';
+}
+
+/** Every cached thread id for a conversation, or `[]` on any failure. */
+function safeCachedThreadIds(conversationId: string): string[] {
+  if (!isDatabaseInitialized()) return [];
+  try {
+    return getThreadIdsForConversation(conversationId);
+  } catch (e) {
+    if (__DEV__) {
+      console.warn('[threadPrune] cached id read failed:', e instanceof Error ? e.message : e);
+    }
+    return [];
+  }
+}
+
+/** `getThreadPruneFacts`, with the same never-throw contract. */
+function safePruneFacts(ids: readonly string[]) {
+  if (ids.length === 0 || !isDatabaseInitialized()) return [];
+  try {
+    return getThreadPruneFacts(ids);
+  } catch (e) {
+    if (__DEV__) {
+      console.warn('[threadPrune] fact read failed:', e instanceof Error ? e.message : e);
+    }
+    return [];
+  }
+}
+
+/**
+ * The pass's premises, read BEFORE the head request (#923 PR B2).
+ *
+ * Every one of them has to predate the response: a thread cached AFTER the
+ * snapshot is one the server may simply not have served yet (P2), and a block
+ * that lands while the request is in flight makes the whole page's per-viewer
+ * values stale (P6a). Returning `null` arms no pass, which is the do-nothing
+ * direction and the answer for `off`, for a DM, for an unresolved conversation
+ * and for an orbit with nothing cached.
+ */
+function capturePruneArmInput(groupId: string): PruneArmCapture | null {
+  // `off` is the kill switch: no snapshot, not even the id read.
+  if (PRUNE_MODE === 'off') return null;
+  const gate = conversationGate(groupId);
+  if (gate !== 'orbit') return null;
+
+  const state = getStoreActions();
+  const userId = state.userId;
+  if (userId === null || userId === '') return null;
+
+  const candidateIds = safeCachedThreadIds(groupId);
+  if (candidateIds.length === 0) return null;
+
+  return {
+    gate,
+    userId,
+    candidateIds,
+    blockedGeneration: state.blockedUsersGeneration,
+    retention: resolvePruneRetention(groupId),
+  };
+}
+
+/**
+ * Conversations whose runner is paused by their screen (#923 PR B2, rev. 5).
+ *
+ * Holds only the SUSPENDED ids: `setPruneSuspended(id, false)` deletes the key,
+ * so the default for anything not in the Set is "not suspended" and a stale
+ * entry can only ever make the runner do less.
+ */
+const pruneSuspended = new Set<string>();
+
+/** One in-flight run per conversation. See {@link runPrune}. */
+const pruneInflight = new Map<string, Promise<void>>();
+
+/**
+ * Pause or resume this conversation's pruning runner (#923 PR B2, rev. 5).
+ *
+ * ThreadsScreen suspends while its search overlay is open or the list is
+ * unfocused: in both states the member is doing something the runner must not
+ * compete with, and a hide under an open search would remove a row the member
+ * is looking at. While suspended the runner does not START, and a run already
+ * in flight stops at its next re-check (`stillValid` reads this flag).
+ */
+export function setPruneSuspended(conversationId: string, suspended: boolean): void {
+  if (suspended) pruneSuspended.add(conversationId);
+  else pruneSuspended.delete(conversationId);
+}
+
+/**
+ * Schedule a pruning run, DETACHED from the page that scheduled it (rev. 5
+ * blocker 2).
+ *
+ * A `setTimeout(0)` rather than a microtask or an awaited call: the timer
+ * callback runs after the current stack AND after the microtask queue has
+ * drained, so the page's own promise has settled and its caller already has
+ * its `LoadMoreResult` before the first prune statement runs. The confirmation
+ * loop can therefore never delay a page, occupy the walk's single-flight slot,
+ * or make `onEndReached` wait on a request the member did not ask for.
+ *
+ * Fire-and-forget by construction: `runPrune` never rejects.
+ *
+ * @param positiveControlId an id the page that scheduled this run SERVED —
+ *   never a cached id. The confirmation stage asks for it first and refuses to
+ *   trust any 404 unless it answers 200.
+ */
+function schedulePrune(groupId: string, positiveControlId: string | null): void {
+  setTimeout(() => {
+    void runPrune(groupId, positiveControlId);
+  }, 0);
+}
+
+/**
+ * Run one pruning pass for a conversation: nominate, prove, then (in `on`
+ * only) hide and delete.
+ *
+ * SINGLE-FLIGHT per conversation, and a second request while one is in flight
+ * is DROPPED rather than queued: two applied pages run one confirmation loop,
+ * and the pass the first run is working from already covers the second page's
+ * rows (`notePassPage` accumulates). A queue would instead let a scroll spend
+ * the request budget several times over on the same evidence.
+ *
+ * It never throws: every failure is this function's own, and a prune is always
+ * optional work.
+ */
+async function runPrune(groupId: string, positiveControlId: string | null): Promise<void> {
+  // §7d's kill switch, first.
+  if (PRUNE_MODE === 'off') return;
+  // Suspended by the screen, or already running for this conversation.
+  if (pruneSuspended.has(groupId)) return;
+  if (pruneInflight.has(groupId)) return;
+
+  const run = executePrune(groupId, positiveControlId).finally(() => {
+    if (pruneInflight.get(groupId) === run) pruneInflight.delete(groupId);
+  });
+  pruneInflight.set(groupId, run);
+  await run;
+}
+
+async function executePrune(groupId: string, positiveControlId: string | null): Promise<void> {
+  try {
+    // Prefer the walk IDLE or EXHAUSTED. A page in flight is work the member
+    // asked for; `rate-limited` has just been told to stop asking, and
+    // `unsupported` means the coverage this pass reasons from can never be
+    // completed. Each of those leaves the pass alone for a later page.
+    const walk = peekWalk(groupId);
+    if (walk === null) return;
+    if (walk.status !== 'idle' && walk.status !== 'exhausted') return;
+
+    // P1, live. Also the gate every later re-check compares against.
+    if (conversationGate(groupId) !== 'orbit') return;
+
+    // The cheap gate: set membership and two scalars. Normally empty, and then
+    // the pass has made no request and touched no row.
+    const candidates = selectPruneCandidates(groupId);
+    if (candidates.length === 0) return;
+
+    // P6b, lazily: one blocked-list read per pass, issued only now that there
+    // is something to nominate. A failed or absent read vetoes everything.
+    const serverBlockedIds = await ensurePassBlockedIds(groupId);
+    if (serverBlockedIds === null) return;
+    if (!revalidatePass(groupId, conversationGate(groupId))) return;
+
+    const facts = safePruneFacts(candidates);
+    const confirmable = resolveConfirmableIds(
+      groupId,
+      facts,
+      serverBlockedIds,
+      conversationGate(groupId),
+    );
+    if (confirmable.length === 0) return;
+
+    const pass = peekPrunePass(groupId);
+    if (pass === null) return;
+
+    const stillValid = (): boolean =>
+      !pruneSuspended.has(groupId) && revalidatePass(groupId, conversationGate(groupId));
+
+    const report = await runConfirmAndPrune(confirmable, {
+      conversationId: groupId,
+      positiveControlId,
+      cachedIdCount: pass.candidateIds.size,
+      complete: pass.complete,
+      stillValid,
+      // P7, both guards: the registry is primary (it survives a params-in-place
+      // switch between two stacked details) and the scalar is the backup.
+      isThreadOpen: (id) => isThreadMounted(id) || id === getStoreActions().activeThreadId,
+      // P10, read LIVE: a group list that landed mid-pass can turn a teardown
+      // orbit into a retention one, and the newer answer always wins.
+      resolveRetention: () => resolvePruneRetention(groupId),
+      stillConfirmable: async (ids) => {
+        if (!stillValid()) return [];
+        // The hard-delete stage's input comes from the QUARANTINE TABLE, so P2
+        // (this pass's arm-time snapshot) and P5 (absent from every raw id the
+        // pass saw) are clauses only this callback can apply — which is exactly
+        // what `resolveConfirmableIds` does, over facts read fresh.
+        const blocked = await ensurePassBlockedIds(groupId);
+        if (blocked === null) return [];
+        if (!stillValid()) return [];
+        return resolveConfirmableIds(
+          groupId,
+          safePruneFacts(ids),
+          blocked,
+          conversationGate(groupId),
+        );
+      },
+      // A 200 proves the thread is alive: stop nominating it.
+      onCandidateLive: (id) => forgetPassCandidates(groupId, [id]),
+    });
+
+    // Re-list exactly what the confirmation stage restored — the engine cleared
+    // the DB flag, the store side is ours.
+    relistRestoredThreads(report.restoredIds);
+    // Idempotence: an id this pass RESOLVED (alive, hidden or deleted) must not
+    // be re-nominated by the next page of the same pass.
+    forgetPassCandidates(groupId, [
+      ...report.restoredIds,
+      ...report.hiddenIds,
+      ...report.deletedIds,
+    ]);
+    // A destroyed media id left in the dedup set would make a later
+    // `processMediaMetadata` for it re-seed nothing.
+    forgetProcessedMediaIds(report.mediaIds);
+  } catch (e) {
+    // A runner failure is never a paging or a UI failure: nothing above this
+    // line is work the member asked for. No ids, no content — the engine owns
+    // the id-free telemetry.
+    if (__DEV__) {
+      console.warn('[threadPrune] pass failed:', e instanceof Error ? e.message : e);
+    }
+  }
+}
+
+/**
+ * The thread detail route answered 404: dismiss the row LOCALLY (#923 PR B2).
+ *
+ * By mode and gate, and never more than one of them:
+ * - an ORBIT thread in `PRUNE_MODE === 'on'` is QUARANTINED — the quarantine
+ *   row is written and, only if that write reached disk, the row is hidden with
+ *   a narrow store purge. Nothing is deleted: the SQLite row, its replies, its
+ *   FTS rows and every media file stay, and a later 200 or a served list page
+ *   brings it straight back. The screen never hard-deletes; a quarantined id
+ *   reaches `removeThreadsLocally` only through §7c, in a later session;
+ * - an orbit thread in `dry-run` or `off`, and a DM (`'not-orbit'`) or an
+ *   unresolved conversation (`'unknown'`) in EVERY mode, keeps today's
+ *   store-only `removeThread`. A cold-start deep link resolves `'unknown'`, so
+ *   that path must stay store-only;
+ * - `forgetWalkIds` runs unconditionally on an orbit 404, in every mode: the
+ *   dismissed id IS in the walk's keep-sets, and leaving it there would bump
+ *   `reopenCount` and scroll the list to the top on the next refresh.
+ *
+ * It acts ONLY on {@link ThreadRowMissingError} — the subclass `loadThread`
+ * throws around the `getThread` call alone. A bare `NotFoundError` from the
+ * group-key leg or the replies leg is not evidence about the thread row and
+ * must never reach a hide.
+ *
+ * @returns whether this error was a missing thread row (and therefore handled),
+ *   so the screen can pop on `true` and rethrow on `false`.
+ */
+export function dismissMissingThreadLocally(threadId: string, error: unknown): boolean {
+  if (!(error instanceof ThreadRowMissingError)) return false;
+
+  const cached = getStoreActions().threads[threadId] ?? safeDbGetThread(threadId);
+  const conversationId = cached?.conversationId ?? null;
+  const gate = conversationId === null ? 'unknown' : conversationGate(conversationId);
+
+  if (gate === 'orbit' && conversationId !== null && PRUNE_MODE === 'on') {
+    const persisted = quarantineThread({
+      threadId,
+      conversationId,
+      nowMs: Date.now(),
+    });
+    // Hide NOTHING whose proof never reached disk: the next launch would
+    // un-hide it with no record of why it had gone.
+    if (persisted) {
+      getStoreActions().purgeThreads(conversationId, [threadId], 'narrow');
+    }
+  } else {
+    getStoreActions().removeThread(threadId);
+  }
+
+  if (gate === 'orbit' && conversationId !== null) {
+    forgetWalkIds(conversationId, [threadId]);
+  }
+  return true;
 }
 
 /**
@@ -1587,12 +2098,26 @@ export function leaveThreadList(groupId: string): void {
  * — `cacheThreadEntities` never re-lists a thread, which would resurrect a
  * trimmed row in the list behind the search overlay.
  *
+ * `options.excludeQuarantined` is an EXPLICIT OPT-IN, used by the search
+ * hydrate alone (#923 PR B2). The filter deliberately does not live inside
+ * `getThreadsByIds`: that is a shared batch read, and a read that silently
+ * dropped rows for every caller would hide a row from paths — a deep link, the
+ * recency fallback, the prune's own facts — that must still see it. The
+ * exclusion is a JS filter over the session Set, which fails open to empty.
+ *
  * @returns how many entities were loaded.
  */
-export function ensureThreadEntitiesCached(threadIds: readonly string[]): number {
+export function ensureThreadEntitiesCached(
+  threadIds: readonly string[],
+  options?: { excludeQuarantined?: boolean },
+): number {
   if (threadIds.length === 0) return 0;
   const { threads: known } = getStoreActions();
-  const missing = [...new Set(threadIds)].filter((id) => known[id] === undefined);
+  let missing = [...new Set(threadIds)].filter((id) => known[id] === undefined);
+  if (options?.excludeQuarantined === true && missing.length > 0) {
+    const hidden = getQuarantinedIdSet();
+    if (hidden.size > 0) missing = missing.filter((id) => !hidden.has(id));
+  }
   if (missing.length === 0) return 0;
 
   const rows = [...safeDbGetThreadsByIds(missing).values()];
@@ -1612,12 +2137,31 @@ export function ensureThreadEntitiesCached(threadIds: readonly string[]): number
  * runs here, against the store row captured BEFORE the request OR, when the
  * store is empty (a cold open straight from a push notification), the row
  * already on disk. See {@link reconcileServerRecency}.
+ *
+ * A 404 FROM THE THREAD CALL ITSELF is re-thrown as
+ * {@link ThreadRowMissingError} (#923 PR B2) — the narrow type the dismissing
+ * consumers test. The group-key leg and the replies leg can 404 too and
+ * neither is evidence that the thread row is gone, so their `NotFoundError`
+ * travels on unchanged and can never reach a hide.
  */
 export async function loadThread(threadId: string): Promise<Thread> {
   const before = getStoreActions().threads[threadId];
   const blockedGenerationBefore = getStoreActions().blockedUsersGeneration;
 
-  const response = await getThread(threadId);
+  let response: ThreadResponse;
+  try {
+    response = await getThread(threadId);
+  } catch (e) {
+    // The try wraps THIS CALL ONLY. Widening it by one line would hand a
+    // key-fetch or replies 404 to the quarantine path.
+    if (e instanceof NotFoundError && !(e instanceof ThreadRowMissingError)) {
+      // No `serverMessage` is carried across: it is raw server text, the
+      // invariant check bans reading it outside `errors.ts`, and the only
+      // consumer of this error routes on the CLASS.
+      throw new ThreadRowMissingError();
+    }
+    throw e;
+  }
   const groupKey = await getOrFetchGroupKey(response.groupId);
   const mapped = await mapThreadResponse(response, groupKey);
 
@@ -1645,6 +2189,11 @@ export async function loadThread(threadId: string): Promise<Thread> {
       if (__DEV__) console.warn('[loadThread] DB write failed:', e instanceof Error ? e.message : e);
     }
   }
+
+  // RESTORE SEAM (#923 PR B2): the detail route answered 200, which is the
+  // strongest evidence there is that this thread is alive. After the write, so
+  // the re-list lands on a row that is already current.
+  restoreQuarantinedThreads([threadId]);
 
   // Already reconciled above (#897) — the slice must not merge again.
   getStoreActions().upsertThread(thread, { authoritativeRecency: true });
@@ -1794,32 +2343,25 @@ export function reconcileThreadReplies(
 
 /**
  * Best-effort local media teardown for replies that were just pruned.
- * Uses the shared `teardownLocalMedia` (row -> file -> store, in that order);
- * a video's thumbnail child is torn down with its parent.
+ *
+ * Collects the ids, then hands the whole set to `teardownMediaIds` (#923),
+ * which keeps the row -> file -> store order, expands each video's thumbnail
+ * child and makes ONE store write for the sweep instead of one per file. The
+ * per-reply try/catch stays: one unreadable reply must not stop the sweep.
  */
 async function teardownMediaForReplies(replyIds: readonly string[]): Promise<void> {
+  const mediaIds: string[] = [];
   for (const replyId of replyIds) {
     let rows: MediaRow[];
     try {
       rows = getMediaForReply(replyId);
     } catch {
-      continue; // one unreadable reply must not stop the sweep
+      continue;
     }
-    for (const row of rows) {
-      try {
-        await teardownLocalMedia(row.id, resolveMediaPath(row.local_path));
-        if (row.thumbnail_media_id) {
-          const thumb = getMedia(row.thumbnail_media_id);
-          await teardownLocalMedia(
-            row.thumbnail_media_id,
-            resolveMediaPath(thumb?.local_path ?? null),
-          );
-        }
-      } catch {
-        // Per-row resilience — the reply rows are already gone either way
-      }
-    }
+    for (const row of rows) mediaIds.push(row.id);
   }
+  if (mediaIds.length === 0) return;
+  await teardownMediaIds(mediaIds);
 }
 
 /**

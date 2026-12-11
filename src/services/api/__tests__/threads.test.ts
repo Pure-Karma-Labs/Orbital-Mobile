@@ -133,6 +133,27 @@ describe('getThread', () => {
       path: '/api/threads/thread-1',
     });
   });
+
+  // #923: the prune's 404 proof is the one caller that must NOT retry a 429 —
+  // it issues one request per candidate and a 429 is no evidence about the row.
+  it('passes retryOn429: false through to the client', async () => {
+    await getThread('thread-1', { retryOn429: false });
+
+    expect(mockRequest).toHaveBeenCalledWith({
+      method: 'GET',
+      path: '/api/threads/thread-1',
+      retryOn429: false,
+    });
+  });
+
+  it('omits the key entirely for every other caller', async () => {
+    await getThread('thread-1', {});
+    await getThread('thread-2', { retryOn429: true });
+
+    for (const call of mockRequest.mock.calls) {
+      expect(call[0]).not.toHaveProperty('retryOn429');
+    }
+  });
 });
 
 describe('getThreadReplies', () => {

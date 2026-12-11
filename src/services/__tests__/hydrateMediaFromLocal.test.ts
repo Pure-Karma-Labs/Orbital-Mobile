@@ -26,8 +26,11 @@ jest.mock('../../database/repositories/mediaRepository', () => ({
   updateMediaParent: jest.fn(),
 }));
 
+// `getThreadsForConversation` was deleted in #923 PR B2 and is NOT replaced
+// here: `hydrateMediaFromLocal` reads media repositories and the store, never a
+// thread read, so the factory only has to cover the writes threadService's
+// module graph pulls in.
 jest.mock('../../database/repositories/threadRepository', () => ({
-  getThreadsForConversation: jest.fn(() => []),
   saveThread: jest.fn(),
   saveThreadBatch: jest.fn(),
 }));

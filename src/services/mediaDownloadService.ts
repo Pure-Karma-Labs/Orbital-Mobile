@@ -68,7 +68,7 @@ import {
 } from './media/mediaLimits';
 import { normalizeContentType } from './media/contentType';
 import { MEDIA_DIR, toStoredMediaPath, resolveMediaPath } from './media/mediaPaths';
-import { teardownLocalMedia } from './media/mediaTeardown';
+import { teardownMediaIds } from './media/mediaTeardown';
 import type { MediaRow } from '../database/repositories/mediaRepository';
 
 // ---------------------------------------------------------------------------
@@ -716,13 +716,14 @@ async function reapOrphanedThumbnailRows(): Promise<void> {
     [Date.now() - ORPHAN_THUMB_MIN_AGE_MS],
   );
 
-  for (const row of rows) {
-    try {
-      // Shared teardown: row → file → store, in that order (mediaTeardown).
-      await teardownLocalMedia(row.id, resolveMediaPath(row.local_path));
-    } catch {
-      // Per-row resilience — one bad row must not stop the sweep
-    }
+  if (rows.length === 0) return;
+  try {
+    // Shared teardown: row → file → store, in that order, for the whole set at
+    // once (#923) — one store write per launch instead of one per orphan.
+    // These rows ARE the thumbnail children, so there is nothing to expand.
+    await teardownMediaIds(rows.map((row) => row.id));
+  } catch {
+    // Best-effort: the reaper runs again on the next launch.
   }
 }
 

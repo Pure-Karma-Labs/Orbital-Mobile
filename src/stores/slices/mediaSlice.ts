@@ -11,6 +11,7 @@ export const createMediaSlice: StateCreator<
   media: {},
   mediaIdsByThread: {},
   mediaIdsByReply: {},
+  mediaPurgeGeneration: 0,
 
   // Actions
 
@@ -264,6 +265,62 @@ export const createMediaSlice: StateCreator<
       },
       false,
       'media/removeMediaForAuthors',
+    );
+  },
+
+  /**
+   * One `set()` for many ids (#923). See {@link MediaActions.removeMediaBatch}.
+   *
+   * "Nothing would change" is tested over BOTH the entity map and the two
+   * indexes, not just the map: the prune's id list comes from SQLite, and this
+   * slice is never persisted, so a perfectly normal batch contains ids this
+   * session never hydrated. One that only clears a dangling index entry is
+   * still a change; one that clears nothing must not bump the generation, or
+   * every pass would re-run File Library's `loadPage` for nothing.
+   */
+  removeMediaBatch: (ids) => {
+    const { media, mediaIdsByThread, mediaIdsByReply, mediaPurgeGeneration } =
+      get();
+    const doomed: ReadonlySet<string> =
+      ids instanceof Set ? ids : new Set(ids as readonly string[]);
+    if (doomed.size === 0) return;
+
+    let removedEntity = false;
+    const updatedMedia: Record<string, MediaItem> = {};
+    for (const [id, item] of Object.entries(media)) {
+      if (doomed.has(id)) removedEntity = true;
+      else updatedMedia[id] = item;
+    }
+
+    let prunedIndex = false;
+    const pruneIndex = (
+      index: Record<string, string[]>,
+    ): Record<string, string[]> => {
+      const next: Record<string, string[]> = {};
+      for (const [parentId, mediaIds] of Object.entries(index)) {
+        if (mediaIds.some((id) => doomed.has(id))) {
+          prunedIndex = true;
+          next[parentId] = mediaIds.filter((id) => !doomed.has(id));
+        } else {
+          next[parentId] = mediaIds;
+        }
+      }
+      return next;
+    };
+    const updatedThreadIndex = pruneIndex(mediaIdsByThread);
+    const updatedReplyIndex = pruneIndex(mediaIdsByReply);
+
+    if (!removedEntity && !prunedIndex) return;
+
+    set(
+      {
+        media: updatedMedia,
+        mediaIdsByThread: updatedThreadIndex,
+        mediaIdsByReply: updatedReplyIndex,
+        mediaPurgeGeneration: mediaPurgeGeneration + 1,
+      },
+      false,
+      'media/removeMediaBatch',
     );
   },
 

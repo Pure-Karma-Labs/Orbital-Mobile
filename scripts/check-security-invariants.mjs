@@ -7254,62 +7254,79 @@ for (const file of MI_READ_SILENT_FILES) {
 // ---------------------------------------------------------------------------
 // 36. fts-rowid-coupling (#923, migration 011)
 //
-// Migration 011 keys both FTS5 tables on their PARENT ROW'S ROWID:
-// `thread_fts.rowid == orbital_threads.rowid`, same for replies. That makes a
-// cheap delete possible (the 005 triggers deleted by an UNINDEXED column, a
-// full FTS scan per row — 42.9 s for 1 000 threads), and it makes two write
-// shapes unsafe:
+// THE RATIONALE IS NOT REPEATED HERE. Migration 011 keys both FTS5 tables on
+// their parent row's rowid (`thread_fts.rowid == orbital_threads.rowid`, same
+// for replies); why that is required, what breaks it, and why the damage is on
+// the WRITE side rather than in search is documented once, in
+// `src/database/migrations/011_fts_rowid_keyed.ts`. Read that file before
+// changing anything below. What follows is only the inventory of what each arm
+// matches and why it is scoped the way it is.
 //
-//  (a) `REPLACE INTO orbital_threads|orbital_replies`, with or without the
-//      `INSERT OR` prefix — SQLite accepts both spellings of the same
-//      statement. REPLACE deletes the row and inserts a new one, which takes a
-//      NEW rowid, so the old FTS row is orphaned PERMANENTLY — nothing can
-//      delete a rowid that no longer exists, and `recursive_triggers` is OFF
-//      so the `_ad` trigger never fires on the delete half either.
-//      `saveThread`/`saveReply` use `INSERT … ON CONFLICT(id) DO UPDATE SET …`,
-//      which keeps the rowid.
+//  (a) `no-replace` — `REPLACE INTO orbital_threads|orbital_replies`, with or
+//      without the `INSERT OR` prefix (SQLite accepts both spellings of the
+//      same statement), anywhere in src/. The remedy is
+//      `INSERT … ON CONFLICT(id) DO UPDATE SET …`, which keeps the rowid.
 //
-//  (b) Any direct write to `thread_fts` / `reply_fts` from outside
-//      `src/database/migrations/`. The index is trigger-maintained; a hand
-//      INSERT/REPLACE/UPDATE/DELETE (or an FTS5 command like
-//      `VALUES('rebuild')`) can write a row at a rowid no parent owns, and such
-//      an orphan costs a stale search hit. Reads (`WHERE thread_fts MATCH ?`)
-//      are untouched by this clause — searchRepository.ts is expected to query
-//      both tables.
+//  (b) `no-direct-write` — any INSERT/REPLACE/UPDATE/DELETE on `thread_fts` /
+//      `reply_fts` from outside `src/database/migrations/`. The index is
+//      trigger-maintained; a hand-written row can sit at a rowid no parent
+//      owns. Reads (`WHERE thread_fts MATCH ?`) are untouched by this clause —
+//      searchRepository.ts is expected to query both tables.
 //
-//  (c) A migration AFTER 011 that renumbers the parent rowids without
-//      rebuilding FTS in the same migration: the 12-step table rebuild
-//      (`CREATE TABLE orbital_…_new` … `RENAME TO orbital_…`) that 003/004 use,
-//      or a `VACUUM`. Both parent tables have a TEXT PRIMARY KEY, so their
-//      rowid is implicit and SQLite is free to reassign it. Afterwards `_ad`
-//      and `_au` delete by a rowid that now belongs to a DIFFERENT row, so they
-//      clear or overwrite an unrelated thread's index entry while the stale
-//      plaintext of the row they meant to touch survives in the index. The
-//      remedy is to re-run 011's rebuild block (`INSERT INTO thread_fts(rowid,
-//      …)` and `INSERT INTO reply_fts(rowid, …)`) in that same migration.
+//  (c) `rebuild-needs-fts` — a migration AFTER 011 that renumbers the parent
+//      rowids must rebuild FTS in the SAME migration (`INSERT INTO
+//      thread_fts(rowid, …)` and `INSERT INTO reply_fts(rowid, …)`, 011's own
+//      block). The arm matches the ACT, not a naming convention, because there
+//      is more than one spelling of a parent-table rebuild (#1040 review fold):
+//        - a copy-aside rebuild: `CREATE TABLE orbital_threads_new` … `RENAME
+//          TO orbital_threads` (what 003/004 do);
+//        - a RENAME-ASIDE rebuild: `ALTER TABLE orbital_threads RENAME TO
+//          orbital_threads_old`, then `CREATE TABLE orbital_threads` under the
+//          original name — the shape the first version of this arm missed
+//          entirely, because it anchored on the `_new` suffix and on a `RENAME
+//          TO` whose target was EXACTLY `orbital_threads`;
+//        - a DROP + CREATE of the same name;
+//        - a `VACUUM`, which may renumber an implicit rowid in place;
+//        - a `DROP TRIGGER` of any of the six 011 FTS triggers, which is the
+//          first step of every one of those rebuilds (the triggers reference
+//          the table being replaced).
+//      Hence `CREATE TABLE … orbital_(threads|replies)\w*` and `RENAME TO` /
+//      `DROP TABLE … orbital_(threads|replies)\w*`: the `\w*` is what admits
+//      `_new`, `_old` and the bare name in one pattern. A new table whose name
+//      merely STARTS with one of those (`orbital_threads_archive`) is reported
+//      too; that over-reports toward safety and is answered by including 011's
+//      rebuild block or renaming the table.
 //
-//      Scoped to numbered migration files whose `NNN_` prefix is ABOVE 011:
-//      004 performs exactly this rebuild and predates the invariant, so a
-//      whole-directory arm would be permanently red against a file no device
-//      can re-run any other way. Scoped by filename rather than by the
-//      `VERSION` export so the check stays textual (no import, no eval), and
-//      because the filename prefix is the order `migrations/index.ts` applies
-//      them in.
+//  (c2) `triggers-restored` — a post-011 migration that drops any of the six
+//      FTS triggers must CREATE that same trigger again in the same migration.
+//      The rebuild INSERTs do not cover this: a migration can re-index every
+//      existing row correctly and still leave the index permanently frozen for
+//      every write that follows, which no later read can detect. (011 itself is
+//      below the version floor and is where the six triggers come from.)
 //
-//  (d) A `VACUUM` anywhere in src/ outside `src/database/migrations/`. Nothing
-//      in the app runs one today; the point of the arm is that a maintenance
-//      helper added later cannot quietly renumber the rowids at runtime, where
-//      no migration gets a chance to rebuild FTS afterwards.
+//      Arm (c)/(c2) are scoped to numbered migration files whose `NNN_` prefix
+//      is ABOVE 011: 004 performs exactly this rebuild and predates the
+//      invariant, so a whole-directory arm would be permanently red against a
+//      file no device can re-run any other way. Scoped by filename rather than
+//      by the `VERSION` export so the check stays textual (no import, no eval),
+//      and because the filename prefix is the order `migrations/index.ts`
+//      applies them in.
+//
+//  (d) `no-vacuum` — a `VACUUM` anywhere in src/ outside
+//      `src/database/migrations/`. Nothing in the app runs one today; the point
+//      of the arm is that a maintenance helper added later cannot quietly
+//      renumber the rowids at runtime, where no migration gets a chance to
+//      rebuild FTS afterwards.
 //
 // The write regexes are whitespace-tolerant across NEWLINES, because the real
 // form is a multi-line template literal in a repository (`INSERT OR REPLACE
 // INTO orbital_threads\n    (id, …)`), and mutation-tested in exactly that
-// shape. Arms (c) and (d) match against the file with `//` line comments and
-// JSDoc continuation lines stripped, so prose about a rebuild does not trip
+// shape. Arms (c), (c2) and (d) match against the file with `//` line comments
+// and JSDoc continuation lines stripped, so prose about a rebuild does not trip
 // them; `--` comments INSIDE a migration's SQL template literal still count,
 // which errs toward reporting.
 //
-// Test files are exempt from all four: `migrations.ddl.test.ts` deliberately
+// Test files are exempt from every arm: `migrations.ddl.test.ts` deliberately
 // executes the REPLACE form (the leg that documents the orphan it creates) and
 // writes stray FTS rows by hand to prove the triggers tolerate them.
 // ---------------------------------------------------------------------------
@@ -7318,6 +7335,7 @@ const FTS_COUPLING_ISSUE = '#923';
 const FTS_REPLACE_RULE = 'fts-rowid-coupling-no-replace';
 const FTS_DIRECT_WRITE_RULE = 'fts-rowid-coupling-no-direct-write';
 const FTS_REBUILD_RULE = 'fts-rowid-coupling-rebuild-needs-fts';
+const FTS_TRIGGERS_RULE = 'fts-rowid-coupling-triggers-restored';
 const FTS_VACUUM_RULE = 'fts-rowid-coupling-no-vacuum';
 const FTS_MIGRATIONS_DIR = join(SRC, 'database', 'migrations');
 const THREAD_REPO = join(SRC, 'database', 'repositories', 'threadRepository.ts');
@@ -7333,15 +7351,24 @@ const FTS_DIRECT_WRITE_RE =
 /** `src/database/migrations/012_foo.ts` -> `12`; `index.ts` -> no match. */
 const FTS_MIGRATION_FILE_RE = /(?:^|\/)(\d+)_[^/]*\.ts$/;
 
-/** The three ways a migration can renumber an implicit parent rowid. */
+/**
+ * Every way a migration can renumber an implicit parent rowid, matched as the
+ * ACT rather than by a naming convention — `\w*` admits `orbital_threads`,
+ * `orbital_threads_new` and `orbital_threads_old` in one pattern, which is what
+ * makes the rename-aside rebuild reachable (see the clause header).
+ */
 const FTS_ROWID_RENUMBER_RES = [
   [
-    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?orbital_(?:threads|replies)_new\b/i,
-    'a parent-table rebuild (`CREATE TABLE orbital_…_new`)',
+    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`[]?orbital_(?:threads|replies)\w*/i,
+    'a parent-table rebuild (`CREATE TABLE orbital_threads|orbital_replies…`, including the `_new` copy-aside and a DROP+CREATE of the same name)',
   ],
   [
-    /RENAME\s+TO\s+orbital_(?:threads|replies)\b/i,
-    'a parent-table rebuild (`RENAME TO orbital_…`)',
+    /(?:RENAME\s+TO|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+["'`[]?orbital_(?:threads|replies)\w*/i,
+    'a parent-table rebuild (`RENAME TO` / `DROP TABLE` of orbital_threads|orbital_replies, including the `_old` rename-aside)',
+  ],
+  [
+    /DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?:thread|reply)_fts_(?:ai|au|ad)\b/i,
+    'a DROP of one of the six 011 FTS triggers (the first step of every parent-table rebuild)',
   ],
   [/\bVACUUM\b/i, 'a `VACUUM`'],
 ];
@@ -7349,6 +7376,20 @@ const FTS_ROWID_RENUMBER_RES = [
 const FTS_THREAD_REBUILD_RE = /INSERT\s+INTO\s+thread_fts\s*\(\s*rowid\b/i;
 const FTS_REPLY_REBUILD_RE = /INSERT\s+INTO\s+reply_fts\s*\(\s*rowid\b/i;
 const FTS_VACUUM_RE = /\bVACUUM\b/i;
+
+/** The six triggers migration 011 creates. A post-011 DROP must be paired. */
+const FTS_TRIGGER_NAMES = [
+  'thread_fts_ai',
+  'thread_fts_au',
+  'thread_fts_ad',
+  'reply_fts_ai',
+  'reply_fts_au',
+  'reply_fts_ad',
+];
+const ftsTriggerDropRe = (name) =>
+  new RegExp(`DROP\\s+TRIGGER\\s+(?:IF\\s+EXISTS\\s+)?${name}\\b`, 'i');
+const ftsTriggerCreateRe = (name) =>
+  new RegExp(`CREATE\\s+TRIGGER\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${name}\\b`, 'i');
 
 /**
  * Blank out `//` line comments and JSDoc continuation lines, preserving line
@@ -7411,6 +7452,21 @@ for (const file of allFiles) {
     const numbered = FTS_MIGRATION_FILE_RE.exec(rel);
     if (!numbered || Number(numbered[1]) <= FTS_ROWID_MIGRATION) continue;
 
+    // Arm (c2): a dropped FTS trigger must be re-created in the same
+    // migration. Independent of the rebuild INSERTs below — re-indexing every
+    // existing row does nothing for the writes that come after, and a missing
+    // trigger is silent in every read.
+    for (const name of FTS_TRIGGER_NAMES) {
+      if (!ftsTriggerDropRe(name).test(code)) continue;
+      if (ftsTriggerCreateRe(name).test(code)) continue;
+      report(
+        file,
+        lineOfIndex(code, code.search(ftsTriggerDropRe(name))),
+        FTS_TRIGGERS_RULE,
+        `this migration drops \`${name}\` and never re-creates it. The 011 triggers are the ONLY writers of thread_fts/reply_fts, so after this migration that half of the index stops being maintained — every later insert, update or delete leaves search stale, and no read can tell. Re-create the trigger (011's body, keyed on the parent rowid) in this same migration (${FTS_COUPLING_ISSUE})`,
+      );
+    }
+
     const hit = FTS_ROWID_RENUMBER_RES.find(([re]) => re.test(code));
     if (!hit) continue;
 
@@ -7450,9 +7506,19 @@ for (const file of allFiles) {
 // The UPSERT is matched INSIDE the `SAVE_*_SQL` template literal, not anywhere
 // in the file: a whole-file regex is satisfied by a docstring that spells the
 // phrase out, and both of these files have docstrings that do exactly that.
-// A template literal carrying an interpolation (`${…}`) does not match, which
-// is intended — the statement these legs bind has to be static.
+//
+// An INTERPOLATED literal is reported explicitly (#1040 review fold). The
+// extraction below is `\`([^\`]*)\``, which happily captures a body containing
+// `${…}` — so the older comment claiming such a literal "does not match" was
+// simply false, and an interpolated statement would have passed the UPSERT
+// check on the strength of its static half. The statement has to be static for
+// two reasons: `migrations.ddl.test.ts` BINDS this exact string against
+// node:sqlite (an interpolation there is a different statement from the one the
+// device runs), and an interpolated table name or conflict target could turn
+// the UPSERT back into a rowid-reassigning write without changing a character
+// the regex sees.
 const SAVE_SQL_UPSERT_RE = /ON\s+CONFLICT\s*\(\s*id\s*\)\s+DO\s+UPDATE\s+SET/i;
+const SAVE_SQL_INTERPOLATION_RE = /\$\{/;
 
 for (const [repo, exportName] of [
   [THREAD_REPO, 'SAVE_THREAD_SQL'],
@@ -7479,6 +7545,15 @@ for (const [repo, exportName] of [
     continue;
   }
 
+  if (SAVE_SQL_INTERPOLATION_RE.test(literal[1])) {
+    report(
+      repo,
+      lineOfIndex(text, literal.index),
+      FTS_REPLACE_RULE,
+      `\`${exportName}\` is an INTERPOLATED template literal — it must be a static string. \`migrations.ddl.test.ts\` binds this exact statement against node:sqlite, so an interpolation makes the tested statement a different one from the statement the device runs, and an interpolated table name or conflict target can reinstate a rowid-reassigning write while still reading as an UPSERT (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+
   if (!SAVE_SQL_UPSERT_RE.test(literal[1])) {
     report(
       repo,
@@ -7487,6 +7562,162 @@ for (const [repo, exportName] of [
       `no \`ON CONFLICT(id) DO UPDATE SET\` inside \`${exportName}\` — the rowid-preserving UPSERT is what migration 011's FTS keying requires, and a mention in a comment is not one (${FTS_COUPLING_ISSUE})`,
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// 37. prune-mode-gate (#923 §7d)
+//
+// The local thread prune can destroy local content, so WHETHER it may is a
+// compile-time constant in git — never a value that can arrive at runtime.
+// Two arms hold that line.
+//
+//  (a) The two constants in `src/config/pruneMode.ts` must keep the shape
+//      `export const NAME: TYPE = __DEV__ ? <nullary call>() : <safe default>;`
+//      — `__DEV__` IMMEDIATELY followed by `?`, so it is the ONLY test in the
+//      expression, and the false arm a literal safe default (`'dry-run'`, and
+//      the 24 h age constant). Three mistakes this catches: flipping the false
+//      arm to `'on'`; adding a second test (`__DEV__ && Config.X ? …`), which
+//      is exactly how a runtime value reaches a Release build; and dropping
+//      the type annotation, which would let the constant widen to `string`
+//      and silently accept an unvalidated value.
+//
+//      The regex is whitespace-tolerant across NEWLINES because the real form
+//      of the age constant IS wrapped over three lines, and both arms are
+//      mutation-tested in that shape.
+//
+//  (b) `Config.PRUNE_*` may be read in `src/config/env.ts` and nowhere else:
+//      that file is the single importer of react-native-config, and
+//      `pruneMode.ts` reads the raw strings from it so the validation and the
+//      `__DEV__` gate have one home. The same arm covers TRACKED env files —
+//      a committed `PRUNE_MODE=on` would hand every build made from this
+//      checkout (CI, TestFlight, Play, smoke) the destructive mode, which is
+//      the one thing the constant exists to prevent. The untracked
+//      `.env.prune.local` the `on` smoke uses is unaffected, by construction:
+//      the tracked set is read from `.gitignore`'s own `!.env…` negations, so
+//      adding a tracked env file to the repo adds it to this check too.
+//
+// NOT re-stated here: the ban on `INSERT OR REPLACE INTO orbital_(threads|
+// replies)` and on direct FTS writes outside `src/database/migrations/`.
+// Clause 36 (fts-rowid-coupling, PR B1) already owns both, whitespace- and
+// newline-tolerant, with the test-file exemption and the non-vacuity legs.
+// ---------------------------------------------------------------------------
+
+const PRUNE_ISSUE = '#923';
+const PRUNE_SHAPE_RULE = 'prune-mode-constant-shape';
+const PRUNE_READER_RULE = 'prune-config-single-reader';
+const PRUNE_MODE_FILE = join(SRC, 'config', 'pruneMode.ts');
+const PRUNE_CONFIG_OWNER = join(SRC, 'config', 'env.ts');
+
+/** `export const NAME: TYPE = __DEV__ ? someFn() : FALLBACK;` */
+const pruneConstantShapeRe = (name, type, fallback) =>
+  new RegExp(
+    `export\\s+const\\s+${name}\\s*:\\s*${type}\\s*=\\s*__DEV__\\s*\\?\\s*` +
+      `[A-Za-z_$][\\w$]*\\s*\\(\\s*\\)\\s*:\\s*${fallback}\\s*;`,
+  );
+
+const PRUNE_CONSTANT_SHAPES = [
+  ['PRUNE_MODE', 'PruneMode', "'dry-run'", "the 'dry-run' literal"],
+  [
+    'PRUNE_QUARANTINE_AGE_MS',
+    'number',
+    'PRUNE_QUARANTINE_AGE_DEFAULT_MS',
+    'the 24 h default constant',
+  ],
+];
+
+/** The mode union itself — without it, the annotation arm passes vacuously. */
+const PRUNE_MODE_UNION_RE =
+  /export\s+type\s+PruneMode\s*=\s*'off'\s*\|\s*'dry-run'\s*\|\s*'on'\s*;/;
+
+let pruneModeText = null;
+try {
+  pruneModeText = readFileSync(PRUNE_MODE_FILE, 'utf8');
+} catch {
+  report(
+    PRUNE_MODE_FILE,
+    1,
+    PRUNE_SHAPE_RULE,
+    `file is missing — it owns the prune's mode gate, and every other check in this clause passes vacuously without it (${PRUNE_ISSUE})`,
+  );
+}
+
+if (pruneModeText !== null) {
+  if (!PRUNE_MODE_UNION_RE.test(pruneModeText)) {
+    report(
+      PRUNE_MODE_FILE,
+      1,
+      PRUNE_SHAPE_RULE,
+      `no \`export type PruneMode = 'off' | 'dry-run' | 'on';\` — the union is what makes the annotation on PRUNE_MODE a real constraint (${PRUNE_ISSUE})`,
+    );
+  }
+
+  for (const [name, type, fallback, fallbackLabel] of PRUNE_CONSTANT_SHAPES) {
+    if (pruneConstantShapeRe(name, type, fallback).test(pruneModeText)) continue;
+    report(
+      PRUNE_MODE_FILE,
+      lineOfIndex(pruneModeText, Math.max(pruneModeText.indexOf(`const ${name}`), 0)),
+      PRUNE_SHAPE_RULE,
+      `\`${name}\` is not \`export const ${name}: ${type} = __DEV__ ? <fn>() : ${fallback};\` any more. That exact shape is the safeguard: \`__DEV__\` must be the ONLY test in the expression (a second one is how a runtime value reaches a Release build), the false arm must be ${fallbackLabel}, and the annotation must stay so the value cannot widen past its validated type (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+// (b) One reader for Config.PRUNE_*, in src/ and in every tracked env file.
+const PRUNE_CONFIG_READ_RE = /\bConfig\s*\.\s*PRUNE_[A-Z0-9_]*/g;
+
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (file === PRUNE_CONFIG_OWNER) continue;
+
+  // Comment-stripped (clause 36's `stripJsComments`, which preserves line
+  // numbers): this clause's own documentation names `Config.PRUNE_MODE` in
+  // prose, and so does the test helper's docstring. A commented-out read is
+  // not a read.
+  const text = stripJsComments(readFileSync(file, 'utf8'));
+  PRUNE_CONFIG_READ_RE.lastIndex = 0;
+  let m;
+  while ((m = PRUNE_CONFIG_READ_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      PRUNE_READER_RULE,
+      `\`${m[0].replace(/\s+/g, '')}\` outside ${relative('.', PRUNE_CONFIG_OWNER)} — that file is the single importer of react-native-config, and \`src/config/pruneMode.ts\` reads the raw strings FROM it so the validation and the \`__DEV__\` gate have exactly one home (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+/** The tracked env files, per `.gitignore`'s own `!.env…` negations. */
+const trackedEnvFiles = (() => {
+  let ignoreText;
+  try {
+    ignoreText = readFileSync('.gitignore', 'utf8');
+  } catch {
+    return [];
+  }
+  return ignoreText
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /^!\.env/.test(line))
+    .map((line) => line.slice(1));
+})();
+
+const PRUNE_ENV_KEY_RE = /^\s*(PRUNE_[A-Z0-9_]*)\s*=/m;
+
+for (const envFile of trackedEnvFiles) {
+  let text;
+  try {
+    text = readFileSync(envFile, 'utf8');
+  } catch {
+    continue; // listed in .gitignore but absent from the checkout
+  }
+  const hit = PRUNE_ENV_KEY_RE.exec(text);
+  if (!hit) continue;
+  report(
+    envFile,
+    lineOfIndex(text, hit.index),
+    PRUNE_READER_RULE,
+    `\`${hit[1]}\` in a TRACKED env file — react-native-config bakes env values at build time, so a committed prune key would hand every build made from this checkout (CI, TestFlight, Play, smoke) whatever it says. The \`on\` smoke uses an UNTRACKED .env.prune.local instead (${PRUNE_ISSUE})`,
+  );
 }
 
 // ---------------------------------------------------------------------------

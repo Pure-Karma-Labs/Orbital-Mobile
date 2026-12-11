@@ -46,6 +46,7 @@
  * `ParsedMedia` carries an entry id and a date and nothing else.
  */
 
+import { yieldToEventLoop } from '../../utils/yieldToEventLoop';
 import { ArchiveReaderError } from './archiveAccess';
 
 import type {
@@ -460,15 +461,3 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted === true) throw new ArchiveReaderError('ECANCELLED');
 }
 
-/**
- * Give the JS thread a turn.
- *
- * `setTimeout(0)` rather than a resolved promise: a microtask does NOT let the
- * UI run, and the whole reason the resolve loop is chunked is that
- * `resolveMediaUris` is synchronous.
- */
-function yieldToEventLoop(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
-}

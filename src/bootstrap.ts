@@ -10,6 +10,8 @@ import { runMigrations } from './database/migrations';
 import { normalizeLegacyMediaPaths } from './database/migrations/normalizeMediaPaths';
 import { tokenManager } from './services/api/tokenManager';
 import { useAppStore } from './stores/useAppStore';
+import { clearQuarantine } from './database/repositories/threadQuarantineRepository';
+import { PRUNE_MODE } from './config/pruneMode';
 import { initIdentityKeyCache } from './services/crypto/keyGenerationService';
 import { installGroupKeyFailureReporter } from './services/groupKeyTelemetry';
 import { isRecoveryInitiator } from './services/recoveryState';
@@ -115,6 +117,24 @@ async function runBootstrap(): Promise<void> {
     initDatabase(dbKey);
   }
   runMigrations();
+  // #923 PR B2 — THE REVERSAL, and it has to run here: after the migration
+  // that creates the table and BEFORE any read path (the first hydrate, the
+  // first search, the first list page) can load the exclusion Set.
+  //
+  // Whenever the mode is not `on`, every quarantine row goes: so a build that
+  // ships with the switch off, or a flip back to `dry-run` after an `on`
+  // release, un-hides everything on the next launch with no member action. It
+  // touches no content, so running it when there is nothing to clear costs one
+  // DELETE over an empty table.
+  if (PRUNE_MODE !== 'on') {
+    try {
+      clearQuarantine();
+    } catch {
+      // The repository already fails open and invalidates its cache; a throw
+      // here must not turn a launch into the login screen.
+      if (__DEV__) console.warn('[bootstrap] clearQuarantine failed');
+    }
+  }
   // Idempotent JS normalization: convert legacy absolute media paths to relative form.
   // Must run after migrations (schema exists) but before any media reads.
   normalizeLegacyMediaPaths();

@@ -63,6 +63,7 @@ function makeStore() {
     cacheThreadEntities: jest.fn(),
     setThreadListPaging: jest.fn(),
     clearThreadListPaging: jest.fn(),
+    purgeThreads: jest.fn(),
 
     contacts: {},
     setContacts: jest.fn(),
@@ -98,6 +99,7 @@ function makeStore() {
     media: {},
     mediaIdsByThread: {},
     mediaIdsByReply: {},
+    mediaPurgeGeneration: 0,
     mergeMediaForThread: jest.fn(),
     mergeMediaForReply: jest.fn(),
     mergeMediaBatch: jest.fn(),
@@ -106,6 +108,7 @@ function makeStore() {
     updateMediaDownloadState: jest.fn(),
     updateMediaUploadState: jest.fn(),
     removeMedia: jest.fn(),
+    removeMediaBatch: jest.fn(),
     removeMediaForAuthor: jest.fn(),
     removeMediaForAuthors: jest.fn(),
 

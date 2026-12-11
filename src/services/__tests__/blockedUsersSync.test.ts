@@ -10,7 +10,7 @@
  * response through isValidUUIDv4.
  */
 
-import { syncBlockedUsers } from '../blockedUsersSync';
+import { fetchServerBlockedIds, syncBlockedUsers } from '../blockedUsersSync';
 
 // Real v4 fixtures (the module filters server ids through isValidUUIDv4).
 const UID_A = '11111111-1111-4111-8111-111111111111';
@@ -260,5 +260,62 @@ describe('syncBlockedUsers', () => {
     await expect(syncBlockedUsers()).rejects.toThrow('server down');
     expect(mockBlockUserApi).not.toHaveBeenCalled();
     expect(mockHydrateBlockedUsers).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// fetchServerBlockedIds (#923) — the prune's READ-ONLY veto source
+// ---------------------------------------------------------------------------
+
+describe('fetchServerBlockedIds', () => {
+  it('returns the server ids as a Set, filtered through isValidUUIDv4', async () => {
+    mockGetBlockedUsers.mockResolvedValue({
+      blockedUserIds: [UID_A, JUNK_ID, UID_B, '', UID_A],
+    });
+
+    const ids = await fetchServerBlockedIds();
+
+    expect(ids).toBeInstanceOf(Set);
+    expect([...ids].sort()).toEqual([UID_A, UID_B].sort());
+    expect(ids.has(JUNK_ID)).toBe(false);
+  });
+
+  it('calls the raw endpoint with retryOn429: false, never syncBlockedUsers', async () => {
+    mockGetBlockedUsers.mockResolvedValue({ blockedUserIds: [UID_A] });
+
+    await fetchServerBlockedIds();
+
+    expect(mockGetBlockedUsers).toHaveBeenCalledTimes(1);
+    expect(mockGetBlockedUsers).toHaveBeenCalledWith({ retryOn429: false });
+    // syncBlockedUsers' two write legs: a veto read must do neither.
+    expect(mockBlockUserApi).not.toHaveBeenCalled();
+    expect(mockHydrateBlockedUsers).not.toHaveBeenCalled();
+  });
+
+  it('never touches the store, so it cannot bump blockedUsersGeneration', async () => {
+    mockGetBlockedUsers.mockResolvedValue({ blockedUserIds: [UID_A, UID_B] });
+    const { useAppStore } = require('../../stores/useAppStore');
+
+    await fetchServerBlockedIds();
+
+    // The generation is bumped only from inside blockUser / unblockUser /
+    // hydrateBlockedUsers, so "never read the store at all" is the strongest
+    // and most durable form of this pin: the prune re-checks that generation
+    // after every await and would void itself on its own read.
+    expect(useAppStore.getState).not.toHaveBeenCalled();
+  });
+
+  it('throws rather than reporting an empty Set when the read fails', async () => {
+    mockGetBlockedUsers.mockRejectedValue(new Error('server down'));
+
+    // The caller's rule is "no blocked read, no prune" — which is only
+    // expressible if a failure is distinguishable from "nothing is blocked".
+    await expect(fetchServerBlockedIds()).rejects.toThrow('server down');
+  });
+
+  it('reports an empty Set when the server really has no blocks', async () => {
+    mockGetBlockedUsers.mockResolvedValue({ blockedUserIds: [] });
+
+    await expect(fetchServerBlockedIds()).resolves.toEqual(new Set());
   });
 });

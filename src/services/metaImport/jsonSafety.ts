@@ -86,6 +86,7 @@
  *    not removing it.
  */
 
+import { yieldToEventLoop } from '../../utils/yieldToEventLoop';
 import type { FileIssueReason } from './types';
 
 /**
@@ -298,18 +299,6 @@ function scanSlice(
   }
 
   return true;
-}
-
-/**
- * Give the JS thread a turn.
- *
- * `setTimeout(0)`, not a resolved promise: a microtask does not let the UI
- * run, and letting the UI run is the entire point of slicing the scan.
- */
-function yieldToEventLoop(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
 }
 
 export type JsonParseOutcome =

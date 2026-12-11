@@ -279,6 +279,33 @@ export class NotFoundError extends ApiError {
 }
 
 /**
+ * A 404 from the thread DETAIL route specifically — the row is not there.
+ *
+ * Narrower than {@link NotFoundError} on purpose, and the narrowness is the
+ * safeguard (#923). `loadThread` touches three endpoints: the thread detail,
+ * the group key and the replies page. Any of them can answer 404, but only the
+ * FIRST is evidence about the thread row: the detail route 404s exactly when
+ * `orbital_threads` has no such id (it answers 403 for a non-member and
+ * carries no author block filter). A 404 from the key leg or the replies leg
+ * means something else entirely and must never be read as "this thread is
+ * gone".
+ *
+ * So `loadThread` wraps ONLY the `getThread` call in this subclass, and every
+ * destructive or hiding consumer tests `e instanceof ThreadRowMissingError` —
+ * never the base class, which would also catch the other two legs.
+ *
+ * Throwing it is a later brief's job; the class ships first so the consumers
+ * and their tests can be written against one name.
+ */
+export class ThreadRowMissingError extends NotFoundError {
+  constructor(serverMessage?: string) {
+    super(serverMessage);
+    this.name = 'ThreadRowMissingError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/**
  * Client-side account-switch refusal.
  *
  * Thrown when a login or signup attempt targets a different user than the one

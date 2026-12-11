@@ -100,6 +100,15 @@ jest.mock('../groupKeyTelemetry', () => ({
     mockInstallGroupKeyFailureReporter(...args),
 }));
 
+// #923 PR B2: the quarantine clear bootstrap runs right after runMigrations.
+// The delegating factory is what makes the handle survive `jest.resetModules()`
+// (see the mode tests below): `withPruneMode` resets the registry, so the
+// module object is rebuilt, but it rebuilds around this same jest.fn.
+const mockClearQuarantine = jest.fn();
+jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
+  clearQuarantine: (...args: unknown[]) => mockClearQuarantine(...args),
+}));
+
 const mockClearAuth = jest.fn();
 jest.mock('../../stores/useAppStore', () => ({
   useAppStore: {
@@ -124,6 +133,7 @@ import {
   getOrCreateMMKVKey,
   getOrCreateDatabaseKey,
 } from '../secure-storage';
+import { withPruneMode } from '../../testUtils/withPruneMode';
 
 // clearKeychainIfFreshInstall is the only unguarded step, so its call count is
 // the direct observable for "the whole sequence ran again".
@@ -375,5 +385,56 @@ describe('bootstrap() idempotency (#914)', () => {
     expect(mockRegisterForegroundConfirmDrain).toHaveBeenCalledTimes(1);
     expect(mockScheduleArchiveConfirmDrain).toHaveBeenCalledTimes(1);
     expect(mockRegisterForegroundNotificationSettingsSync).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #923 PR B2: the reversal. Whenever the mode is not `on`, every quarantine
+// row goes on the next launch — so a build that ships with the switch off, or
+// a flip back to `dry-run`, un-hides everything with no member action.
+// ---------------------------------------------------------------------------
+
+describe('bootstrap and the quarantine (#923 PR B2)', () => {
+  afterEach(() => {
+    setRecoveryInitiator(false);
+    jest.restoreAllMocks();
+    jest.clearAllMocks();
+  });
+
+  it('bootstrap clears the quarantine when the mode is not on', async () => {
+    await withPruneMode({ rawMode: 'dry-run' }, async ({ PRUNE_MODE }) => {
+      expect(PRUNE_MODE).toBe('dry-run');
+      // REQUIRED inside the body: `withPruneMode` called `jest.resetModules()`,
+      // so the file-level `bootstrap` import is a DIFFERENT module instance,
+      // bound to the old `pruneMode` — asserting against it would silently
+      // read zero calls.
+      const { bootstrap: freshBootstrap } = require('../../bootstrap');
+      const { runMigrations } = require('../../database/migrations');
+
+      await freshBootstrap();
+      await flushLazyImports();
+
+      // The whole table: no conversation argument.
+      expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
+      expect(mockClearQuarantine).toHaveBeenCalledWith();
+      // AFTER the migration that creates the table — and that is the only
+      // ordering a read path could be racing.
+      expect(mockClearQuarantine.mock.invocationCallOrder[0]).toBeGreaterThan(
+        (runMigrations as jest.Mock).mock.invocationCallOrder[0],
+      );
+    });
+  });
+
+  it('bootstrap leaves the quarantine alone in on mode', async () => {
+    await withPruneMode({ rawMode: 'on' }, async ({ PRUNE_MODE }) => {
+      expect(PRUNE_MODE).toBe('on');
+      const { bootstrap: freshBootstrap } = require('../../bootstrap');
+
+      await freshBootstrap();
+      await flushLazyImports();
+
+      // The switch is live: the hides this build made must survive a launch.
+      expect(mockClearQuarantine).not.toHaveBeenCalled();
+    });
   });
 });

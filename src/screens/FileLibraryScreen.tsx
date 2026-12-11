@@ -263,6 +263,14 @@ export function FileLibraryScreen({ navigation }: Props): React.JSX.Element {
   // unblock re-runs page 0. `?? []` outside the selector is for the screen
   // test's store mock, which resolves selectors against a partial state.
   const blockedUserIds = useAppStore((s) => s.blockedUserIds);
+  // A NUMBER, so zustand's default `Object.is` comparison is right and the
+  // grid re-reads SQLite exactly once per prune that removed something (#923).
+  // The rows below live in component state, read straight from SQLite, so a
+  // local prune is otherwise invisible here: the grid would keep rendering
+  // rows whose files are gone and the lightbox would keep opening them. `?? 0`
+  // is for the screen test's partial store mock, the same reason as
+  // `blockedUserIds` above.
+  const mediaPurgeGeneration = useAppStore((s) => s.mediaPurgeGeneration) ?? 0;
   const blockedKey = useMemo(
     () => [...(blockedUserIds ?? [])].sort().join(','),
     [blockedUserIds],
@@ -463,7 +471,11 @@ export function FileLibraryScreen({ navigation }: Props): React.JSX.Element {
         );
       });
     },
-    [sortState.sortBy, sortState.sortOrder, contentFilter, orbitFilter, excludeAuthorIds],
+    // `mediaPurgeGeneration` is read for its IDENTITY effect only (#923): a
+    // bump changes `loadPage`, which re-runs the reset effect below and drops
+    // the destroyed rows. It is deliberately not used in the body.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mediaPurgeGeneration is an invalidation token, not an input
+    [sortState.sortBy, sortState.sortOrder, contentFilter, orbitFilter, excludeAuthorIds, mediaPurgeGeneration],
   );
 
   // Reset + reload on filter/sort change (and on a real block/unblock, which

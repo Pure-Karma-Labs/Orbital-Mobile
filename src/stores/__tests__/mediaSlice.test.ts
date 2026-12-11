@@ -5,9 +5,25 @@
  * updateMediaUploadState, removeMedia (both sides of every conditional).
  */
 
+// `partializeAppState` lives in useAppStore, which builds the real persisted
+// store at import time — mock MMKV the way persistence.test.ts does.
+jest.mock('react-native-mmkv', () => ({
+  createMMKV: jest.fn(() => ({
+    getString: jest.fn(),
+    set: jest.fn(),
+    remove: jest.fn(),
+    getBoolean: jest.fn(),
+    getNumber: jest.fn(),
+    contains: jest.fn(),
+    getAllKeys: jest.fn(),
+    clearAll: jest.fn(),
+  })),
+}));
+
 import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import { createMediaSlice } from '../slices/mediaSlice';
+import { partializeAppState } from '../useAppStore';
 import { makeThread as makeThreadFixture } from '../../testUtils/makeThread';
 import type { AppState, MediaItem, Reply, Thread } from '../../types/store';
 
@@ -75,6 +91,7 @@ function makeStore() {
         threadLastViewedAt: {},
         setThreads: jest.fn(),
         upsertThread: jest.fn(),
+        purgeThreads: jest.fn(),
         removeThread: jest.fn(),
         setActiveThread: jest.fn(),
         setReplies: jest.fn(),
@@ -670,5 +687,95 @@ describe('mediaSlice — removeMediaForAuthor (#897)', () => {
     expect(after.media).toBe(before.media);
     expect(after.mediaIdsByThread).toBe(before.mediaIdsByThread);
     expect(after.mediaIdsByReply).toBe(before.mediaIdsByReply);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// removeMediaBatch — the local prune's one store write (#923)
+// ---------------------------------------------------------------------------
+
+describe('mediaSlice — removeMediaBatch (#923)', () => {
+  /** Two thread-attached items and two reply-attached ones. */
+  function seedBothIndexes() {
+    const store = makeStore();
+    store.getState().mergeMediaForThread('thread-1', [
+      makeMediaItem({ id: 'media-t1', threadId: 'thread-1', replyId: null }),
+      makeMediaItem({ id: 'media-t2', threadId: 'thread-1', replyId: null }),
+    ]);
+    store.getState().mergeMediaForReply('reply-1', [
+      makeMediaItem({ id: 'media-r1', threadId: null, replyId: 'reply-1' }),
+      makeMediaItem({ id: 'media-r2', threadId: null, replyId: 'reply-1' }),
+    ]);
+    return store;
+  }
+
+  it('removeMediaBatch: one set(), prunes both indexes', () => {
+    const store = seedBothIndexes();
+    const generationBefore = store.getState().mediaPurgeGeneration;
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().removeMediaBatch(['media-t1', 'media-r1']);
+    unsubscribe();
+
+    const state = store.getState();
+    expect('media-t1' in state.media).toBe(false);
+    expect('media-r1' in state.media).toBe(false);
+    expect('media-t2' in state.media).toBe(true);
+    expect('media-r2' in state.media).toBe(true);
+    // Parent keys themselves survive — only the ids are filtered out.
+    expect(state.mediaIdsByThread['thread-1']).toEqual(['media-t2']);
+    expect(state.mediaIdsByReply['reply-1']).toEqual(['media-r2']);
+    // FileLibraryScreen's loadPage depends on this counter: without a bump a
+    // mounted grid keeps rendering rows whose files are already gone.
+    expect(state.mediaPurgeGeneration).toBe(generationBefore + 1);
+    // One write however many ids — the grid, the lightbox and the unthrottled
+    // MMKV persist see a single transition.
+    expect(notifications).toBe(1);
+  });
+
+  it('removeMediaBatch: no set() and no generation bump when nothing matches', () => {
+    const store = seedBothIndexes();
+    const before = store.getState();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().removeMediaBatch(['media-never-hydrated']);
+    store.getState().removeMediaBatch([]);
+    unsubscribe();
+
+    const after = store.getState();
+    expect(after).toBe(before);
+    expect(after.mediaPurgeGeneration).toBe(before.mediaPurgeGeneration);
+    expect(notifications).toBe(0);
+  });
+
+  it('removeMediaBatch: a dangling index entry alone counts as a change', () => {
+    // The prune's ids come from SQLite and this slice is never persisted, so a
+    // perfectly normal batch names ids this session only ever saw in an index.
+    const store = makeStore();
+    store.setState({ mediaIdsByThread: { 'thread-1': ['media-dangling'] } });
+    const generationBefore = store.getState().mediaPurgeGeneration;
+
+    store.getState().removeMediaBatch(['media-dangling']);
+
+    const state = store.getState();
+    expect(state.mediaIdsByThread['thread-1']).toEqual([]);
+    expect(state.mediaPurgeGeneration).toBe(generationBefore + 1);
+  });
+
+  it('media state is never persisted', () => {
+    // mediaPurgeGeneration restarts at 0 every launch BY DESIGN: a restored
+    // counter would read as "a prune just happened" on the first render.
+    const persisted = partializeAppState(makeStore().getState());
+
+    expect('mediaPurgeGeneration' in persisted).toBe(false);
+    expect('media' in persisted).toBe(false);
+    expect('mediaIdsByThread' in persisted).toBe(false);
+    expect('mediaIdsByReply' in persisted).toBe(false);
   });
 });

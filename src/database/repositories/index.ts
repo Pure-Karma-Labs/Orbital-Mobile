@@ -2,6 +2,7 @@ export * from './conversationRepository';
 export * from './itemRepository';
 export * from './mediaRepository';
 export * from './threadRepository';
+export * from './threadQuarantineRepository';
 export * from './replyRepository';
 export * from './signalIdentityKeyRepository';
 export * from './signalSessionRepository';

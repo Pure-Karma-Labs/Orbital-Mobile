@@ -56,10 +56,26 @@ export function getGroupThreads(
   });
 }
 
-export function getThread(threadId: string): Promise<ThreadResponse> {
+/**
+ * One thread's detail row.
+ *
+ * `retryOn429: false` is for the local prune's 404 PROOF (#923), which calls
+ * this route once per candidate, serially, behind its own per-pass cap. The
+ * route shares `generalLimiter` (500 req / IP / 15 min) with media and with
+ * every other member behind the same IP, so three extra client retries per
+ * capped pass would spend a budget the member needs for content — and a 429 is
+ * not evidence either way about the row, so the prune simply ends its loop.
+ * Every user-facing caller (`loadThread`, the deep-link open) keeps the
+ * default retry.
+ */
+export function getThread(
+  threadId: string,
+  options?: { retryOn429?: boolean },
+): Promise<ThreadResponse> {
   return request<ThreadResponse>({
     method: 'GET',
     path: `/api/threads/${encodeURIComponent(threadId)}`,
+    ...(options?.retryOn429 === false ? { retryOn429: false } : {}),
   });
 }
 

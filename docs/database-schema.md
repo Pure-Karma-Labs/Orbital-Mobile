@@ -353,7 +353,7 @@ Draft persistence.
 ## Migration Strategy
 
 - **Version tracking:** `PRAGMA user_version` (integer)
-- **File naming:** `001_initial_schema.sql`, `002_fts5_search.sql`, etc.
+- **File naming:** `NNN_description.ts` (e.g. `005_fts5_search.ts`, `011_fts_rowid_keyed.ts`), each exporting `VERSION` and its SQL; `001_initial_schema.sql` is the original baseline
 - **Runner contract:** The migration runner reads `user_version`, runs all migrations with higher numbers in order, then sets `user_version` to the latest
 - **Transactions:** Each migration runs inside a single transaction (except `PRAGMA` statements which must be outside)
 - **Forward-only:** No down migrations — rollback by restoring backup

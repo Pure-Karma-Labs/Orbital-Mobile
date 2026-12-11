@@ -7252,6 +7252,109 @@ for (const file of MI_READ_SILENT_FILES) {
 }
 
 // ---------------------------------------------------------------------------
+// 36. fts-rowid-coupling (#923, migration 011)
+//
+// Migration 011 keys both FTS5 tables on their PARENT ROW'S ROWID:
+// `thread_fts.rowid == orbital_threads.rowid`, same for replies. That makes a
+// cheap delete possible (the 005 triggers deleted by an UNINDEXED column, a
+// full FTS scan per row — 42.9 s for 1 000 threads), and it makes two write
+// shapes unsafe:
+//
+//  (a) `INSERT OR REPLACE INTO orbital_threads|orbital_replies`. REPLACE
+//      deletes the row and inserts a new one, which takes a NEW rowid, so the
+//      old FTS row is orphaned PERMANENTLY — nothing can delete a rowid that
+//      no longer exists, and `recursive_triggers` is OFF so the `_ad` trigger
+//      never fires on the delete half either. `saveThread`/`saveReply` use
+//      `INSERT … ON CONFLICT(id) DO UPDATE SET …`, which keeps the rowid.
+//
+//  (b) Any direct write to `thread_fts` / `reply_fts` from outside
+//      `src/database/migrations/`. The index is trigger-maintained; a hand
+//      INSERT/UPDATE/DELETE (or an FTS5 command like `VALUES('rebuild')`) can
+//      write a row at a rowid no parent owns, and such an orphan costs a stale
+//      search hit. Reads (`WHERE thread_fts MATCH ?`) are untouched by this
+//      clause — searchRepository.ts is expected to query both tables.
+//
+// Both regexes are whitespace-tolerant across NEWLINES, because the real form
+// is a multi-line template literal in a repository (`INSERT OR REPLACE INTO
+// orbital_threads\n    (id, …)`), and mutation-tested in exactly that shape.
+//
+// Test files are exempt from both: `migrations.ddl.test.ts` deliberately
+// executes the REPLACE form (the leg that documents the orphan it creates) and
+// writes stray FTS rows by hand to prove the triggers tolerate them.
+// ---------------------------------------------------------------------------
+
+const FTS_COUPLING_ISSUE = '#923';
+const FTS_REPLACE_RULE = 'fts-rowid-coupling-no-replace';
+const FTS_DIRECT_WRITE_RULE = 'fts-rowid-coupling-no-direct-write';
+const FTS_MIGRATIONS_DIR = join(SRC, 'database', 'migrations');
+const THREAD_REPO = join(SRC, 'database', 'repositories', 'threadRepository.ts');
+const REPLY_REPO = join(SRC, 'database', 'repositories', 'replyRepository.ts');
+
+const FTS_REPLACE_RE = /INSERT\s+OR\s+REPLACE\s+INTO\s+(orbital_threads|orbital_replies)\b/gi;
+const FTS_DIRECT_WRITE_RE =
+  /(?:INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO|DELETE\s+FROM|UPDATE)\s+(thread_fts|reply_fts)\b/gi;
+
+const isFtsTestFile = (rel) =>
+  rel.includes('__tests__/') ||
+  rel.includes('.test.ts') ||
+  rel.includes('.test.tsx') ||
+  rel.includes('testUtils/');
+
+const lineOfIndex = (text, index) => text.slice(0, index).split('\n').length;
+
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (isFtsTestFile(rel)) continue;
+
+  const text = readFileSync(file, 'utf8');
+
+  FTS_REPLACE_RE.lastIndex = 0;
+  let m;
+  while ((m = FTS_REPLACE_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      FTS_REPLACE_RULE,
+      `\`INSERT OR REPLACE INTO ${m[1]}\` — REPLACE assigns a new rowid and orphans this row's FTS entry forever. Use \`INSERT … ON CONFLICT(id) DO UPDATE SET …\` listing every non-id column, blobs NULLed (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+
+  if (rel.startsWith(FTS_MIGRATIONS_DIR)) continue;
+
+  FTS_DIRECT_WRITE_RE.lastIndex = 0;
+  while ((m = FTS_DIRECT_WRITE_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      FTS_DIRECT_WRITE_RULE,
+      `a direct write to \`${m[1]}\` outside src/database/migrations/ — the FTS index is maintained by the 011 triggers, keyed on the parent rowid; a hand-written row can sit at a rowid no parent owns (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+}
+
+// Non-vacuity: the two writers this clause protects must still exist and must
+// still carry the UPSERT. Without this, deleting `saveThread` — or quietly
+// rewriting it as a bare INSERT that loses the server's update — would leave
+// both bans above passing over nothing at all.
+for (const repo of [THREAD_REPO, REPLY_REPO]) {
+  let text;
+  try {
+    text = readFileSync(repo, 'utf8');
+  } catch {
+    report(repo, 1, FTS_REPLACE_RULE, `file is missing — it owns the UPSERT the 011 FTS rowid coupling depends on (${FTS_COUPLING_ISSUE})`);
+    continue;
+  }
+  if (!/ON\s+CONFLICT\s*\(\s*id\s*\)\s+DO\s+UPDATE\s+SET/i.test(text)) {
+    report(
+      repo,
+      1,
+      FTS_REPLACE_RULE,
+      `no \`ON CONFLICT(id) DO UPDATE SET\` in this repository — the rowid-preserving UPSERT is what migration 011's FTS keying requires (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
 

@@ -63,7 +63,7 @@ describe('runMigrations', () => {
       if (sql === 'PRAGMA user_version') {
         // The CURRENT head version: this case is "nothing left to run", so it
         // has to move with every new migration.
-        return { rows: [{ user_version: 10 }], rowsAffected: 0 };
+        return { rows: [{ user_version: 11 }], rowsAffected: 0 };
       }
       return { rows: [], rowsAffected: 0 };
     });
@@ -202,6 +202,94 @@ describe('runMigrations', () => {
     expect(v10Sql).not.toMatch(/CREATE TABLE|DROP TABLE|RENAME TO/);
   });
 
+  it('runs v11 migration re-keying both FTS5 tables on the parent rowid (#923)', () => {
+    const executeSync = jest.fn((sql: string) => {
+      if (sql === 'PRAGMA user_version') {
+        return { rows: [{ user_version: 10 }], rowsAffected: 0 };
+      }
+      return { rows: [], rowsAffected: 0 };
+    });
+    makeDb(executeSync);
+    runMigrations();
+
+    const sqls = (executeSync.mock.calls as unknown as [string][]).map(([sql]) => sql);
+    const v11Sql = sqls.find((s) => s.includes('DROP TRIGGER IF EXISTS thread_fts_ai'));
+    expect(v11Sql).toBeDefined();
+
+    // All six 005 triggers are dropped BY NAME — a trigger left standing would
+    // keep writing FTS rows keyed the old way.
+    for (const trigger of [
+      'thread_fts_ai',
+      'thread_fts_au',
+      'thread_fts_ad',
+      'reply_fts_ai',
+      'reply_fts_au',
+      'reply_fts_ad',
+    ]) {
+      expect(v11Sql).toContain(`DROP TRIGGER IF EXISTS ${trigger};`);
+      expect(v11Sql).toContain(`CREATE TRIGGER ${trigger} `);
+    }
+    // Exactly six triggers exist afterwards — the same six names 005 created.
+    expect(v11Sql!.match(/CREATE TRIGGER /g)).toHaveLength(6);
+
+    // Both virtual tables are dropped and recreated (the rebuild below needs
+    // an empty table, and rowids on an existing FTS table cannot be rewritten).
+    expect(v11Sql).toContain('DROP TABLE IF EXISTS thread_fts;');
+    expect(v11Sql).toContain('DROP TABLE IF EXISTS reply_fts;');
+    expect(v11Sql).toContain('CREATE VIRTUAL TABLE thread_fts USING fts5(');
+    expect(v11Sql).toContain('CREATE VIRTUAL TABLE reply_fts USING fts5(');
+
+    // THE invariant: an FTS row's rowid IS its parent row's rowid.
+    // DELETE triggers key on old.rowid (the whole point of 011 — the 005 form
+    // deleted by an UNINDEXED column, a full FTS scan per row).
+    expect(v11Sql).toMatch(
+      /CREATE TRIGGER thread_fts_ad AFTER DELETE ON orbital_threads BEGIN\s+DELETE FROM thread_fts WHERE rowid = old\.rowid;/,
+    );
+    expect(v11Sql).toMatch(
+      /CREATE TRIGGER reply_fts_ad AFTER DELETE ON orbital_replies BEGIN\s+DELETE FROM reply_fts WHERE rowid = old\.rowid;/,
+    );
+    // _ai and _au both delete by new.rowid FIRST (orphan tolerance: a stray row
+    // at that rowid would otherwise fail the insert and abort the parent write),
+    // then re-insert AT that rowid. Four triggers, four unconditional deletes.
+    expect(v11Sql).toContain('DELETE FROM thread_fts WHERE rowid = new.rowid;');
+    expect(v11Sql).toContain('DELETE FROM reply_fts WHERE rowid = new.rowid;');
+    expect(v11Sql!.match(/WHERE rowid = new\.rowid;/g)).toHaveLength(4);
+    expect(v11Sql!.match(/WHERE rowid = old\.rowid;/g)).toHaveLength(2);
+    // Every insert names rowid as the first column and binds the parent's rowid.
+    expect(v11Sql).toContain(
+      'INSERT INTO thread_fts(rowid, thread_id, conversation_id, title, body, author_username)',
+    );
+    expect(v11Sql).toContain(
+      'INSERT INTO reply_fts(rowid, reply_id, thread_id, conversation_id, body, author_username)',
+    );
+    expect(v11Sql).toContain('SELECT new.rowid, new.id,');
+    // Counted, not just present: with `includes` alone, one trigger could quietly
+    // drop `rowid` from its column list and the assertion above would still be
+    // satisfied by the other trigger and the rebuild. Three inserts per table
+    // (_ai, _au, rebuild) and four trigger-side SELECTs bind the parent rowid.
+    expect(v11Sql!.match(/INSERT INTO thread_fts\(rowid,/g)).toHaveLength(3);
+    expect(v11Sql!.match(/INSERT INTO reply_fts\(rowid,/g)).toHaveLength(3);
+    expect(v11Sql!.match(/SELECT new\.rowid, new\.id,/g)).toHaveLength(4);
+
+    // Both tables are rebuilt from the source rows, which also collapses every
+    // duplicate the pre-011 REPLACE path accumulated.
+    expect(v11Sql).toMatch(
+      /INSERT INTO thread_fts\(rowid,[^)]*\)\s*\n\s*SELECT rowid, id, conversation_id, title, body, author_username\s*\n\s*FROM orbital_threads WHERE body IS NOT NULL;/,
+    );
+    expect(v11Sql).toMatch(
+      /FROM orbital_replies r\s*\n\s*JOIN orbital_threads t ON r\.thread_id = t\.id/,
+    );
+
+    expect(sqls).toContain('PRAGMA user_version = 11');
+
+    // 011 rewrites DERIVED content only: no parent table is rebuilt, so the
+    // runner must not toggle foreign keys. The DROP/CREATE TABLE assertions are
+    // scoped to the orbital_ tables, since 011 legitimately drops thread_fts.
+    const fkOffCount = sqls.filter((s) => s === 'PRAGMA foreign_keys = OFF').length;
+    expect(fkOffCount).toBe(0);
+    expect(v11Sql).not.toMatch(/CREATE TABLE orbital_|DROP TABLE orbital_|RENAME TO/);
+  });
+
   it('migration 009 persists no sourceItemId (plaintext-class, #921/#925)', () => {
     const executeSync = jest.fn((sql: string) => {
       if (sql === 'PRAGMA user_version') {
@@ -262,5 +350,42 @@ describe('runMigrations', () => {
       ([sql]) => sql,
     );
     expect(sqls).toContain('ROLLBACK');
+  });
+
+  it('rethrows the ORIGINAL error when the ROLLBACK also throws', () => {
+    // SQLite rolls some failures back on its own, after which ROLLBACK throws
+    // "cannot rollback - no transaction is active". If that artifact replaced
+    // the migration error, a bricked launch would reach Sentry with no
+    // diagnosis at all — so the runner swallows it and rethrows the original.
+    const executeSync = jest.fn((sql: string) => {
+      if (sql === 'PRAGMA user_version') {
+        return { rows: [{ user_version: 0 }], rowsAffected: 0 };
+      }
+      if (sql === 'ROLLBACK') {
+        throw new Error('cannot rollback - no transaction is active');
+      }
+      if (sql === 'BEGIN TRANSACTION' || sql === 'COMMIT' || sql.startsWith('PRAGMA')) {
+        return { rows: [], rowsAffected: 0 };
+      }
+      // Anything else is the migration SQL itself.
+      throw new Error('no such column: body');
+    });
+    makeDb(executeSync);
+
+    let caught: unknown;
+    try {
+      runMigrations();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe('no such column: body');
+    expect((caught as Error).message).not.toContain('cannot rollback');
+
+    // The rollback was still attempted — swallowing its error must not mean
+    // skipping the call.
+    const sqls = (executeSync.mock.calls as unknown as [string][]).map(([sql]) => sql);
+    expect(sqls).toContain('ROLLBACK');
+    expect(sqls).not.toContain('COMMIT');
   });
 });

@@ -1296,12 +1296,14 @@ async function fetchAndApplyThreadPage(
     );
   }
 
-  // Reconcile before persisting: `saveThreadBatch` is INSERT OR REPLACE, so a
-  // reply applied while this request was in flight would otherwise reach the
-  // store but be overwritten on disk by the pre-reply value, and the thread
-  // would sort low again after a cold start. The other direction (#897) is a
-  // block that legitimately LOWERS the server's per-viewer value, which the
-  // old unconditional max-merge could never let through.
+  // Reconcile before persisting: `saveThreadBatch` overwrites every non-id
+  // column with the server's value (an UPSERT since #923's migration 011, a
+  // REPLACE before it — overwriting either way), so a reply applied while this
+  // request was in flight would otherwise reach the store but be overwritten on
+  // disk by the pre-reply value, and the thread would sort low again after a
+  // cold start. The other direction (#897) is a block that legitimately LOWERS
+  // the server's per-viewer value, which the old unconditional max-merge could
+  // never let through.
   const storeAfter = getStoreActions();
   const threadsAfter = storeAfter.threads;
   const blockedSetChanged = storeAfter.blockedUsersGeneration !== blockedGenerationBefore;

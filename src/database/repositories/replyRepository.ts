@@ -22,16 +22,49 @@ import type { Reply } from '../../types/store';
 // ============================================================
 
 /**
- * Insert or replace a reply row. Writes plaintext columns only;
- * encrypted blob columns are left NULL.
+ * The exact statement {@link saveReply} binds.
+ *
+ * Exported for ONE reason: `migrations.ddl.test.ts` executes it against the
+ * real migration chain on `node:sqlite`, and a hand copy there could drift out
+ * of the rowid coupling it exists to prove. Nothing else may use it — every
+ * writer of orbital_replies goes through `saveReply`.
+ */
+export const SAVE_REPLY_SQL = `INSERT INTO orbital_replies
+    (id, thread_id, author_id, body, author_username,
+     parent_reply_id, depth, created_at, updated_at, sync_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      thread_id = excluded.thread_id,
+      author_id = excluded.author_id,
+      body = excluded.body,
+      author_username = excluded.author_username,
+      parent_reply_id = excluded.parent_reply_id,
+      depth = excluded.depth,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at,
+      sync_status = excluded.sync_status,
+      body_encrypted = NULL,
+      body_iv = NULL`;
+
+/**
+ * Insert or update a reply row. Writes plaintext columns only;
+ * encrypted blob columns are explicitly NULLed.
+ *
+ * UPSERT, never `INSERT OR REPLACE` (#923 migration 011). The FTS5 index is
+ * keyed on this row's **rowid**: REPLACE deletes the row and inserts a new one,
+ * taking a new rowid, which orphans the old `reply_fts` row PERMANENTLY —
+ * nothing can delete a rowid that no longer exists. `ON CONFLICT(id) DO UPDATE`
+ * keeps the rowid and fires `reply_fts_au`, so the index stays one row per
+ * reply. A `check-security-invariants` clause bans the REPLACE form here.
+ *
+ * The `DO UPDATE SET` must list EVERY non-id column, and must keep NULLing
+ * `body_encrypted`/`body_iv`: that is what makes it byte-equivalent to the
+ * REPLACE it replaced (REPLACE left unlisted columns at their defaults). A
+ * column added to this table without a line here would silently keep its old
+ * value on the next server page.
  */
 export function saveReply(reply: Reply): void {
   if (!isDatabaseInitialized()) return;
-
-  const sql = `INSERT OR REPLACE INTO orbital_replies
-    (id, thread_id, author_id, body, author_username,
-     parent_reply_id, depth, created_at, updated_at, sync_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
   const params = [
     reply.id,
@@ -46,7 +79,7 @@ export function saveReply(reply: Reply): void {
     reply.syncStatus,
   ];
 
-  execute(sql, params);
+  execute(SAVE_REPLY_SQL, params);
 }
 
 /**

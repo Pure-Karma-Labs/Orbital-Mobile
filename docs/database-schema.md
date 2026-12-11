@@ -384,3 +384,5 @@ Draft persistence.
 | 007 | `007_media_archive_confirmed.ts` | Add archive_confirmed column (default 0) to orbital_media |
 | 008 | `008_drop_media_sync_tables.ts` | Drop orbital_media_sync_requests and orbital_media_sync_pending_uploads |
 | 009 | `009_meta_import_tables.ts` | Add import_jobs, import_items, import_item_media for resumable Facebook/Instagram import (#921) |
+| 010 | `010_thread_import_display.ts` | Add is_import, import_source, media_count to orbital_threads; three ALTERs, never a rebuild (the 005 FTS triggers hang off that table) (#927) |
+| 011 | `011_fts_rowid_keyed.ts` | Rebuild thread_fts/reply_fts and all six FTS triggers keyed on the **parent row's rowid**, orphan-tolerant, with a NULL-body arm; collapses the duplicate FTS rows the old `INSERT OR REPLACE` path accumulated. Pairs with the `saveThread`/`saveReply` UPSERT: REPLACE would take a new rowid and orphan the FTS row permanently. Never rebuild or VACUUM orbital_threads/orbital_replies without rebuilding FTS in the same migration (#923) |

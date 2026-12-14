@@ -74,6 +74,7 @@ export const useThreads = () =>
     trimThreadsToHead: s.trimThreadsToHead,
     cacheThreadEntities: s.cacheThreadEntities,
     upsertThread: s.upsertThread,
+    purgeThreads: s.purgeThreads,
     removeThread: s.removeThread,
     setActiveThread: s.setActiveThread,
     setReplies: s.setReplies,

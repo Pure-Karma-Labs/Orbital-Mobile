@@ -390,6 +390,31 @@ export interface ThreadRecencyWriteOptions {
   authoritativeRecency?: boolean;
 }
 
+/**
+ * How much of a thread's in-memory state a purge destroys (#923).
+ *
+ * Three levels, because `threadLastViewedAt` is not like the rest of the
+ * state: it is the only PERSISTED, non-reconstructible thing keyed by thread
+ * id. Replies and the reply index come back from the server or SQLite; a read
+ * watermark exists nowhere else, so dropping it for a row that is merely out
+ * of memory gives a thread the member has already read its unread dot back.
+ *
+ * - `'narrow'` — the entity, its id in the conversation's list, and
+ *   `activeThreadId` if it matches. Everything re-fetchable or re-derivable
+ *   STAYS: replies, the reply index and the per-thread read watermark. This is
+ *   what a 404 dismissal and a quarantine (hide) use, so restoring the row is
+ *   free and a DM 404 does not resurrect an unread badge.
+ * - `'full'` — the narrow set plus the thread's `replies` and
+ *   `replyIdsByThread`. For a row that is out of memory but not gone: the
+ *   trim, whose replies would otherwise leak for the life of the session.
+ *   KEEPS the watermark.
+ * - `'hard-delete'` — the full set plus `threadLastViewedAt`. Only for a row
+ *   whose SQLite row and replies have actually been destroyed (§7c), where
+ *   there is no thread left for a watermark to be about. (`localWipe` and key
+ *   recovery clear the map wholesale and do not come through here.)
+ */
+export type ThreadPurgeTreatment = 'full' | 'narrow' | 'hard-delete';
+
 export interface ThreadsActions {
   setThreads: (
     conversationId: string,
@@ -452,6 +477,28 @@ export interface ThreadsActions {
   /** Drop every paging slot in one write (local wipe / key recovery). */
   clearThreadListPaging: () => void;
   upsertThread: (thread: Thread, options?: ThreadRecencyWriteOptions) => void;
+  /**
+   * Drop many threads of ONE conversation in a single `set()` (#923).
+   *
+   * The shared reducer behind {@link ThreadsActions.removeThread} and
+   * {@link ThreadsActions.trimThreadsToHead}. Which keys it touches is decided
+   * by `THREAD_PURGE_TREATMENT` in the slice — a `satisfies Record<keyof
+   * ThreadsState, …>` manifest, so a field added to the state must be
+   * classified before the build passes.
+   *
+   * Two invariants callers rely on:
+   * - the conversation's ENTRY in `threadIdsByConversation` always survives
+   *   (it may become `[]`, it never becomes absent) — `handleImportCompleted`
+   *   reads `undefined` as "this list was never loaded";
+   * - nothing is written at all when nothing would change, over EVERY treated
+   *   key — a destructive pass that finds nothing must not re-render a list or
+   *   trigger the MMKV persist.
+   */
+  purgeThreads: (
+    conversationId: string,
+    ids: ReadonlySet<string> | readonly string[],
+    treatment: ThreadPurgeTreatment,
+  ) => void;
   removeThread: (id: string) => void;
   setActiveThread: (id: string | null) => void;
   setReplies: (threadId: string, replies: Reply[]) => void;
@@ -595,6 +642,19 @@ export interface MediaState {
   media: Record<string, MediaItem>;
   mediaIdsByThread: Record<string, string[]>;
   mediaIdsByReply: Record<string, string[]>;
+  /**
+   * Monotonic counter bumped by every {@link MediaActions.removeMediaBatch}
+   * that actually removed something (#923).
+   *
+   * NOT persisted — like the rest of this slice, it is absent from
+   * `partializeAppState`'s allowlist, so it restarts at 0 every launch. It
+   * exists because a mounted File Library holds its rows in LOCAL component
+   * state read from SQLite, not from this store: without a signal, a prune
+   * that deleted those rows and their files would leave the grid rendering
+   * them (and the lightbox opening them) until the next filter change.
+   * `FileLibraryScreen` therefore depends on this value in `loadPage`.
+   */
+  mediaPurgeGeneration: number;
 }
 
 export interface MediaActions {
@@ -608,6 +668,22 @@ export interface MediaActions {
   updateMediaDownloadState: (id: string, state: MediaItem['downloadState'], localPath?: string) => void;
   updateMediaUploadState: (id: string, state: MediaItem['uploadState']) => void;
   removeMedia: (id: string) => void;
+  /**
+   * Evict many media ids in ONE `set()`, pruning both parent indexes (#923).
+   *
+   * The batch counterpart of {@link MediaActions.removeMedia}, for the local
+   * prune: a pass accumulates every torn-down id and applies one store write,
+   * so the grid, the lightbox and the unthrottled MMKV persist see a single
+   * transition instead of one per file.
+   *
+   * In-session only — SQLite and the files are the teardown's own business and
+   * are already gone by the time this runs (row -> file -> store). Bumps
+   * {@link MediaState.mediaPurgeGeneration} for EVERY non-empty batch, even
+   * one that changes nothing in memory: the rows it is about are already
+   * deleted, and File Library pages from SQLite, not from this slice. An EMPTY
+   * batch does not `set()` at all.
+   */
+  removeMediaBatch: (ids: ReadonlySet<string> | readonly string[]) => void;
   /**
    * Evict every in-memory media item whose author is `authorId` (#897).
    * Convenience wrapper over {@link removeMediaForAuthors}.

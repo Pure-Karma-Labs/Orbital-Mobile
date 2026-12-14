@@ -78,3 +78,45 @@ export async function syncBlockedUsers(): Promise<void> {
 
   await Promise.allSettled(localOnly.map((id) => blockUserApi(id)));
 }
+
+/**
+ * READ the server's blocked list, and nothing else (#923).
+ *
+ * The local prune needs the server's blocks as a VETO: the mirror in the store
+ * is hydrated only at login, cold start and key recovery, with no in-session
+ * sync, so a block made on another install would otherwise read to the prune
+ * as "the author's threads are gone from my list" — i.e. as a deletion. One
+ * owner for that read lives here, next to `syncBlockedUsers`, so the filter
+ * rule cannot drift between them.
+ *
+ * What it deliberately does NOT do, and why each matters:
+ * - it never calls `syncBlockedUsers`, which PUSHES local-only blocks and
+ *   HYDRATES server-only ones. A read-only veto must not mutate the very state
+ *   the veto is checked against;
+ * - it never touches `blockedUserIds` or bumps `blockedUsersGeneration` — the
+ *   prune re-checks that generation after every await to void itself when a
+ *   block lands mid-pass, and bumping it here would make the pass cancel
+ *   itself on its own read;
+ * - it does not swallow failures. A failed read must leave the caller unable
+ *   to tell "nothing is blocked" from "I could not find out", so it THROWS
+ *   rather than returning an empty Set, and the caller's rule is: no blocked
+ *   read, no prune.
+ *
+ * `retryOn429: false` — see `getBlockedUsers`. The v4 filter is the same
+ * strict subset `syncBlockedUsers` applies (the backend's own gate is
+ * shape-only because the genesis id is not a v4, #251), so a junk id can never
+ * be admitted; counts only are warned, never ids.
+ */
+export async function fetchServerBlockedIds(): Promise<Set<string>> {
+  const { blockedUserIds: rawServerIds } = await getBlockedUsers({
+    retryOn429: false,
+  });
+
+  const serverIds = rawServerIds.filter(isValidUUIDv4);
+  if (__DEV__ && rawServerIds.length !== serverIds.length) {
+    console.warn(
+      `[BlockedUsersSync] dropped ${rawServerIds.length - serverIds.length} malformed server id(s)`,
+    );
+  }
+  return new Set(serverIds);
+}

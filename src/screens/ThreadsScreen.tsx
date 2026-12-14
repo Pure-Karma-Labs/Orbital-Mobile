@@ -2,8 +2,15 @@
  * Threads inbox screen — orbit selector, search bar, day-grouped thread list.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useFocusEffect } from '@react-navigation/native';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import {
   Animated,
   FlatList,
@@ -38,6 +45,7 @@ import {
   loadThreadsForGroup,
   hydrateThreadsFromLocal,
   ensureThreadEntitiesCached,
+  setPruneSuspended,
 } from '../services/threadService';
 import { markConversationReadEverywhere } from '../services/conversationService';
 import {
@@ -283,11 +291,49 @@ export function ThreadsScreen({ navigation }: ThreadsScreenProps): React.JSX.Ele
    * dropped from the store (#923). FTS still has their ids, so without this
    * the result row would have no thread to render. Entities only — never the
    * list — so a trimmed tail row does not reappear behind the search overlay.
+   *
+   * A LAYOUT effect (#923 PR B2): `showSearchEmpty` keys on the rows that will
+   * actually render, so between the results landing and the hydrate the screen
+   * has results it cannot render yet. A passive effect runs after paint, which
+   * put "No results" on screen for a frame before the rows appeared; a layout
+   * effect's state update is flushed before that paint.
+   *
+   * `excludeQuarantined` is the explicit opt-in: a thread the server has
+   * dropped is hidden from the list, and search is the one read path that
+   * could otherwise hand its entity back and re-paint the row.
    */
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isSearching || resultThreadIds.length === 0) return;
-    ensureThreadEntitiesCached(resultThreadIds);
+    ensureThreadEntitiesCached(resultThreadIds, { excludeQuarantined: true });
   }, [isSearching, resultThreadIds]);
+
+  /**
+   * Pause the pruning runner while the member is in the way of it (#923 PR B2).
+   *
+   * Two states, one writer: SEARCH OPEN (a hide would pull a row out from
+   * under an open result list) and UNFOCUSED (whatever the member is doing, it
+   * is not this list, and the runner must not compete with the screen they are
+   * actually on). Both resolve to the same per-conversation flag, so they are
+   * computed together — two independent effects would race to write opposite
+   * values for the same orbit.
+   *
+   * The cleanup RESUMES rather than suspends: it runs on unmount and on an
+   * orbit switch, and leaving the orbit the member just left suspended would
+   * mean one tab visit could stop its pruning for the rest of the session. The
+   * next run of this effect immediately re-suspends the NEW orbit if it needs
+   * it, so no conversation is wrongly unsuspended either. Pruning is
+   * nominate-then-prove-then-quarantine (§7): a resume can only ever let the
+   * runner start, never make it destroy anything a later re-check would veto.
+   */
+  const isFocused = useIsFocused();
+  useEffect(() => {
+    if (!activeConversationId) return;
+    const target = activeConversationId;
+    setPruneSuspended(target, isSearching || !isFocused);
+    return () => {
+      setPruneSuspended(target, false);
+    };
+  }, [activeConversationId, isSearching, isFocused]);
 
   /**
    * A reopen dropped the walked tail out from under this list (#923 review):
@@ -553,8 +599,15 @@ export function ThreadsScreen({ navigation }: ThreadsScreenProps): React.JSX.Ele
     ? conversations[activeConversationId]
     : undefined;
 
-  // Determine which empty state to show
-  const showSearchEmpty = isSearching && resultThreadIds.length === 0;
+  // Determine which empty state to show.
+  //
+  // #923 PR B2: on the rows that will actually RENDER, not on the raw result
+  // ids. FTS answers from the ids on disk, and the renderable set is narrower
+  // than that — a blocked author's row is filtered out, a trimmed row has no
+  // entity until the hydrate above runs, and a quarantined row has none at
+  // all. Keying on `resultThreadIds` showed an empty list under a "No results"
+  // state, or (worse) no empty state over a list of nothing.
+  const showSearchEmpty = isSearching && listRows.length === 0;
   const showEmpty = !isSearching && threadList.length === 0;
 
   return (

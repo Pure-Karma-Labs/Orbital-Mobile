@@ -73,10 +73,19 @@ export function saveReply(reply: Reply): void {
     reply.body ?? null,
     reply.authorUsername,
     reply.parentReplyId ?? null,
-    reply.depth,
+    // The two NOT NULL-with-default columns are coalesced at the bind, to their
+    // own schema defaults (migration 004: `depth INTEGER NOT NULL DEFAULT 0`,
+    // `sync_status TEXT NOT NULL DEFAULT 'synced'`). See the matching block in
+    // threadRepository.saveThread: `INSERT OR REPLACE` substituted the column
+    // default for a NULL here, the #923 UPSERT ABORTS, and the abort propagates
+    // out of `saveReplyBatch`'s transaction — so one malformed reply cost a
+    // whole thread's replies their local cache. `??`, never `||`, so an
+    // empty-string syncStatus stays unsynced (it shields its thread from the
+    // prune; see replyRepository.getThreadIdsWithUnsyncedReplies).
+    reply.depth ?? 0,
     Math.floor(reply.createdAt),
     Math.floor(reply.updatedAt),
-    reply.syncStatus,
+    reply.syncStatus ?? 'synced',
   ];
 
   execute(SAVE_REPLY_SQL, params);
@@ -157,6 +166,56 @@ export function getRepliesForThread(threadId: string): Reply[] {
   );
 
   return rows.map(mapRowToReply);
+}
+
+/**
+ * How many ids one `IN (…)` statement binds. Same bound and same reason as
+ * `threadRepository.ID_CHUNK_SIZE` (`SQLITE_MAX_VARIABLE_NUMBER` is 999 on the
+ * older builds this app has shipped against).
+ */
+const ID_CHUNK_SIZE = 200;
+
+/**
+ * Of the given thread ids, those that hold at least one reply which is NOT
+ * `'synced'` (#923 PR B2, predicate P9).
+ *
+ * One set query per chunk rather than a read per thread, and ids only — the
+ * bodies are plaintext and never leave the DB for this question.
+ *
+ * ANY hit SHIELDS the thread from the prune. An unsynced reply is content the
+ * member wrote that the server has never acknowledged: it cannot be re-created
+ * from anywhere, it can never send (the thread is gone server-side, which is
+ * the hypothesis under test), and keeping a stale local row is the recoverable
+ * direction while deleting an unsent reply is not.
+ *
+ * `!= 'synced'` rather than an enumeration of the pending states, so a sync
+ * status added later shields by default instead of needing to be remembered
+ * here. The one shape this predicate cannot see is a NULL (SQL's `!=` is never
+ * true against one) — which is why it is sound: the column is
+ * `TEXT NOT NULL DEFAULT 'synced'` (migration 004), so a NULL cannot exist in
+ * it, and the thread's own `sync_status` is checked separately by P3.
+ *
+ * Returns empty array if database is not initialized.
+ */
+export function getThreadIdsWithUnsyncedReplies(ids: readonly string[]): string[] {
+  if (!isDatabaseInitialized()) return [];
+
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+
+  const out = new Set<string>();
+  for (let i = 0; i < unique.length; i += ID_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = queryMany<{ thread_id: string }>(
+      `SELECT DISTINCT thread_id FROM orbital_replies
+        WHERE thread_id IN (${placeholders}) AND sync_status != 'synced'`,
+      chunk,
+    );
+    for (const row of rows) out.add(row.thread_id);
+  }
+
+  return [...out];
 }
 
 // ============================================================

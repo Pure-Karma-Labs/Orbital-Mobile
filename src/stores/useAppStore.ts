@@ -79,10 +79,25 @@ export function partializeAppState(state: AppState): PersistedState {
 }
 
 /**
- * Null out any persisted `lastMessageAt` that is not a finite number > 0 (#883).
+ * Null out any persisted `lastMessageAt` that is not a finite number > 0 (#883),
+ * and DELETE every rehydrated `contentRetentionDays` (#923 §0b).
  *
- * Rows are copied only when the value actually changes, so a healthy blob
+ * Rows are copied only when something actually changes, so a healthy blob
  * hydrates the same object identities it always did.
+ *
+ * WHY `contentRetentionDays` IS STRIPPED. It is the only licence for a
+ * destructive media teardown: `null` means "the server says this orbit never
+ * expires content" and is the single value that permits one. Builds before #923
+ * wrote a PLACEHOLDER `null` on create and join, and `conversations` is
+ * persisted verbatim — so a blob written by any shipped build can carry a
+ * `null` that never came from the server. `restoreSession` also mounts the UI
+ * before `loadConversations` resolves, so even a correctly written row is
+ * re-read from storage long before this session has confirmed it.
+ *
+ * Deleting the key makes `undefined` ("not loaded", which KEEPS media) the only
+ * state a rehydrated row can be in, and leaves this session's group list as the
+ * only writer of the field. The key is removed rather than set to `undefined`
+ * so that an `in`/`hasOwnProperty` reader cannot see it either.
  */
 function sanitizePersistedConversations(
   saved: Record<string, unknown>,
@@ -97,10 +112,14 @@ function sanitizePersistedConversations(
     }
     const raw = (row as { lastMessageAt?: unknown }).lastMessageAt;
     const normalized = typeof raw === 'number' ? maxTimestamp(raw, null) : null;
-    out[id] =
-      normalized === raw
-        ? (row as Conversation)
-        : ({ ...(row as Conversation), lastMessageAt: normalized });
+    const hasRetention = Object.prototype.hasOwnProperty.call(row, 'contentRetentionDays');
+    if (normalized === raw && !hasRetention) {
+      out[id] = row as Conversation;
+      continue;
+    }
+    const copy: Conversation = { ...(row as Conversation), lastMessageAt: normalized };
+    delete copy.contentRetentionDays;
+    out[id] = copy;
   }
   return out;
 }

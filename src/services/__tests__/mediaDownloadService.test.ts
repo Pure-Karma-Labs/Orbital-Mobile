@@ -26,13 +26,28 @@ jest.mock('../api/media', () => ({
 
 const mockGetMedia = jest.fn();
 const mockUpdateDownloadState = jest.fn();
-/** Used by the #724c thumbnail reaper through media/mediaTeardown. */
+/**
+ * The single-id teardown's row delete. The #724c reaper no longer reaches it —
+ * it goes through the batched `teardownMediaIds` — so the reaper tests assert
+ * it is NOT called, which is what keeps a silent regression to the per-id loop
+ * from passing.
+ */
 const mockDeleteMedia = jest.fn();
+/** The batched teardown's row delete and path read (#923). */
+const mockDeleteMediaByIds = jest.fn(
+  (_ids: readonly string[]): void => undefined,
+);
+const mockGetMediaTeardownRowsByIds = jest.fn(
+  (_ids: readonly string[]): unknown[] => [],
+);
 
 jest.mock('../../database/repositories/mediaRepository', () => ({
   getMedia: (...args: unknown[]) => mockGetMedia(...args),
   updateDownloadState: (...args: unknown[]) => mockUpdateDownloadState(...args),
   deleteMedia: (...args: unknown[]) => mockDeleteMedia(...args),
+  deleteMediaByIds: (ids: readonly string[]) => mockDeleteMediaByIds(ids),
+  getMediaTeardownRowsByIds: (ids: readonly string[]) =>
+    mockGetMediaTeardownRowsByIds(ids),
 }));
 
 // mediaTeardown's DB guard. Defaults to "initialized" so the reaper's row
@@ -43,12 +58,16 @@ jest.mock('../../database/connection', () => ({
 
 const mockUpdateMediaDownloadState = jest.fn();
 const mockRemoveMedia = jest.fn();
+const mockRemoveMediaBatch = jest.fn(
+  (_ids: readonly string[]): void => undefined,
+);
 
 jest.mock('../../stores/useAppStore', () => ({
   useAppStore: {
     getState: jest.fn(() => ({
       updateMediaDownloadState: mockUpdateMediaDownloadState,
       removeMedia: mockRemoveMedia,
+      removeMediaBatch: (ids: readonly string[]) => mockRemoveMediaBatch(ids),
     })),
   },
 }));
@@ -1056,6 +1075,12 @@ describe('cleanupOrphanedMedia', () => {
   describe('thumbnail orphan reaper', () => {
     const OLD_CHILD_PATH = `${MEDIA_DIR}/old-child.jpg`;
 
+    type ReaperRow = {
+      id: string;
+      local_path: string | null;
+      thumbnail_media_id?: string | null;
+    };
+
     /**
      * Arm the reaper's query with rows, and leave every OTHER queryMany call
      * (pass 2's downloaded-row sweep) returning nothing.
@@ -1063,12 +1088,35 @@ describe('cleanupOrphanedMedia', () => {
      * queryMany is mocked, so the WHERE clause is not executed here — the SQL
      * itself is asserted as text below, and the age/reference/LIMIT semantics
      * it encodes are SQLite's.
+     *
+     * The same fixture rows also back `getMediaTeardownRowsByIds`, which is
+     * how the batched teardown re-reads the paths for the ids it was handed.
+     * It is a FILTER over the fixture, not a fixed answer: the teardown asks
+     * only about the ids it is given, so a reaper that passed the wrong set
+     * would resolve the wrong paths here instead of silently getting all of
+     * them back.
      */
-    function armReaperRows(rows: unknown[]): void {
+    function armReaperRows(rows: ReaperRow[]): void {
       mockQueryMany.mockImplementation((...args: unknown[]) => {
         const sql = args[0] as string;
-        return sql.includes('is_thumbnail = 1') ? rows : [];
+        // The reaper's own projection is two columns; the third lives on the
+        // teardown read below.
+        return sql.includes('is_thumbnail = 1')
+          ? rows.map((row) => ({ id: row.id, local_path: row.local_path }))
+          : [];
       });
+      mockGetMediaTeardownRowsByIds.mockImplementation(
+        (ids: readonly string[]) => {
+          const wanted = new Set(ids);
+          return rows
+            .filter((row) => wanted.has(row.id))
+            .map((row) => ({
+              id: row.id,
+              local_path: row.local_path,
+              thumbnail_media_id: row.thumbnail_media_id ?? null,
+            }));
+        },
+      );
     }
 
     beforeEach(() => {
@@ -1076,15 +1124,21 @@ describe('cleanupOrphanedMedia', () => {
       rnfs.readDir.mockResolvedValue([]);
     });
 
-    it('deletes an unreferenced child row BEFORE unlinking its file', async () => {
+    it('deletes the unreferenced child rows BEFORE unlinking their files', async () => {
       fsFiles.set(OLD_CHILD_PATH, 1234);
       armReaperRows([{ id: 'old-child', local_path: 'media/old-child.jpg' }]);
 
       const rnfs = require('@dr.pogodin/react-native-fs');
       await cleanupOrphanedMedia();
 
-      expect(mockDeleteMedia).toHaveBeenCalledWith('old-child');
-      expect(mockRemoveMedia).toHaveBeenCalledWith('old-child');
+      // ONE batched row delete and ONE store write for the whole sweep — the
+      // per-id forms must not be reached at all (#923).
+      expect(mockDeleteMediaByIds).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMediaByIds).toHaveBeenCalledWith(['old-child']);
+      expect(mockRemoveMediaBatch).toHaveBeenCalledTimes(1);
+      expect(mockRemoveMediaBatch).toHaveBeenCalledWith(['old-child']);
+      expect(mockDeleteMedia).not.toHaveBeenCalled();
+      expect(mockRemoveMedia).not.toHaveBeenCalled();
       // The relative column went through resolveMediaPath: the raw value would
       // have been a silent unlink no-op, leaving the plaintext frame on disk.
       expect(rnfs.unlink).toHaveBeenCalledWith(OLD_CHILD_PATH);
@@ -1095,7 +1149,7 @@ describe('cleanupOrphanedMedia', () => {
       const unlinkIndex = (rnfs.unlink as jest.Mock).mock.calls.findIndex(
         (c: unknown[]) => c[0] === OLD_CHILD_PATH,
       );
-      expect(mockDeleteMedia.mock.invocationCallOrder[0]).toBeLessThan(
+      expect(mockDeleteMediaByIds.mock.invocationCallOrder[0]).toBeLessThan(
         (rnfs.unlink as jest.Mock).mock.invocationCallOrder[unlinkIndex],
       );
     });
@@ -1135,8 +1189,8 @@ describe('cleanupOrphanedMedia', () => {
       const rnfs = require('@dr.pogodin/react-native-fs');
       await cleanupOrphanedMedia();
 
-      expect(mockDeleteMedia).toHaveBeenCalledWith('pathless-child');
-      expect(mockRemoveMedia).toHaveBeenCalledWith('pathless-child');
+      expect(mockDeleteMediaByIds).toHaveBeenCalledWith(['pathless-child']);
+      expect(mockRemoveMediaBatch).toHaveBeenCalledWith(['pathless-child']);
       expect(rnfs.unlink).not.toHaveBeenCalled();
     });
 
@@ -1148,21 +1202,40 @@ describe('cleanupOrphanedMedia', () => {
 
       await cleanupOrphanedMedia();
 
-      expect(mockDeleteMedia).toHaveBeenCalledWith('old-child');
+      expect(mockDeleteMediaByIds).toHaveBeenCalledWith(['old-child']);
     });
 
-    it('keeps sweeping when one row blows up', async () => {
+    it('still deletes the rows and unlinks when the store write blows up', async () => {
+      const BAD_CHILD_PATH = `${MEDIA_DIR}/bad-child.jpg`;
+      const GOOD_CHILD_PATH = `${MEDIA_DIR}/good-child.jpg`;
+      fsFiles.set(BAD_CHILD_PATH, 11);
+      fsFiles.set(GOOD_CHILD_PATH, 22);
       armReaperRows([
-        { id: 'bad-child', local_path: null },
-        { id: 'good-child', local_path: null },
+        { id: 'bad-child', local_path: 'media/bad-child.jpg' },
+        { id: 'good-child', local_path: 'media/good-child.jpg' },
       ]);
-      mockRemoveMedia.mockImplementationOnce(() => {
+      // The batched teardown's ONE store write is also its one chance to
+      // throw: it is the last phase, so a throwing store must cost neither
+      // the row delete nor either unlink, and must not reach the caller.
+      mockRemoveMediaBatch.mockImplementationOnce(() => {
         throw new Error('store exploded');
       });
 
-      await cleanupOrphanedMedia();
+      const rnfs = require('@dr.pogodin/react-native-fs');
+      await expect(cleanupOrphanedMedia()).resolves.toBeUndefined();
 
-      expect(mockDeleteMedia).toHaveBeenCalledWith('good-child');
+      // The throwing implementation was actually consumed -- without this the
+      // rest of the case would pass against a reaper that never wrote to the
+      // store at all.
+      expect(mockRemoveMediaBatch).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMediaByIds).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMediaByIds.mock.calls[0][0]).toEqual(
+        expect.arrayContaining(['bad-child', 'good-child']),
+      );
+      expect(rnfs.unlink).toHaveBeenCalledWith(BAD_CHILD_PATH);
+      expect(rnfs.unlink).toHaveBeenCalledWith(GOOD_CHILD_PATH);
+      expect(fsFiles.has(BAD_CHILD_PATH)).toBe(false);
+      expect(fsFiles.has(GOOD_CHILD_PATH)).toBe(false);
     });
 
     it('never throws when the query itself fails', async () => {

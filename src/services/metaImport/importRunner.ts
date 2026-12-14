@@ -89,7 +89,7 @@ import {
 import { fulfillPendingWraps } from '../conversationService';
 import { classifyImportCryptoError, openImportKeySession } from '../crypto/importCrypto';
 import { captureError } from '../telemetry';
-import { loadThreadsForGroup } from '../threadService';
+import { loadThreadsForGroup, restoreQuarantinedThreads } from '../threadService';
 import {
   isArchiveCancellation,
   openArchiveSession,
@@ -235,8 +235,14 @@ export interface ImportPreflight {
   readonly otherOpenImport: { readonly importId: string } | null;
   readonly allowance: ImportAllowance;
   readonly limits: ImportLimits;
-  /** From `Conversation.contentRetentionDays`; null when the orbit keeps all. */
-  readonly contentRetentionDays: number | null;
+  /**
+   * From `Conversation.contentRetentionDays`. THREE-STATE: a number of days,
+   * `null` when the orbit keeps posts forever, and `undefined` when it has not
+   * been loaded this session (#923 §0b strips the rehydrated value). See
+   * {@link retentionDaysFor} — `undefined` must never be rendered as "no
+   * retention".
+   */
+  readonly contentRetentionDays: number | null | undefined;
   readonly importable: number;
   readonly remainingPosts: number;
   readonly estimatedBytes: number;
@@ -1889,6 +1895,19 @@ async function submitClaimedBatch(r: ActiveRun, batch: readonly BuiltImportItem[
         items: batch.map((b) => b.wire),
       });
       const mapped = mapBatchResults(batch, response.results);
+
+      // RESTORE SEAM (#923 PR B2): a `duplicate` carries the thread the server
+      // resolved this item to, which is proof that thread exists server-side —
+      // the one thing a quarantine (a local hide behind a 404) says it does
+      // not. Never-hidden ids cost a `Set.size` check and no query.
+      const duplicateThreadIds: string[] = [];
+      for (const result of mapped.applied) {
+        if (result.status === 'duplicate' && typeof result.threadId === 'string') {
+          duplicateThreadIds.push(result.threadId);
+        }
+      }
+      if (duplicateThreadIds.length > 0) restoreQuarantinedThreads(duplicateThreadIds);
+
       const applied = applyBatchOutcome(r.jobId, mapped.applied, workGuard(r));
       if (applied.kind === 'cancelled') return 'stop';
 
@@ -2534,8 +2553,22 @@ function importableTotal(counts: Record<string, number>): number {
 // Preflight
 // ---------------------------------------------------------------------------
 
-function retentionDaysFor(conversationId: string): number | null {
-  return useAppStore.getState().conversations[conversationId]?.contentRetentionDays ?? null;
+/**
+ * The orbit's retention in days, and THREE-STATE on purpose.
+ *
+ * `undefined` is "we do not know", and it is the NORMAL pre-load answer, not an
+ * edge case: #923 §0b deletes `contentRetentionDays` from every rehydrated
+ * conversation row (a persisted `null` is the one value that could license a
+ * media teardown), so until `loadConversations` resolves this reads `undefined`
+ * for every orbit. An absent conversation row reads `undefined` too.
+ *
+ * Collapsing that to `null` with a `?? null` is what made the preflight omit
+ * its deletion warning when the import flow opened on a cold start: `null`
+ * means "this orbit keeps posts forever", which is a promise about the
+ * member's content we cannot make from a value we never loaded.
+ */
+function retentionDaysFor(conversationId: string): number | null | undefined {
+  return useAppStore.getState().conversations[conversationId]?.contentRetentionDays;
 }
 
 /**

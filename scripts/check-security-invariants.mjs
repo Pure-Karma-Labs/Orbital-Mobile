@@ -7254,62 +7254,79 @@ for (const file of MI_READ_SILENT_FILES) {
 // ---------------------------------------------------------------------------
 // 36. fts-rowid-coupling (#923, migration 011)
 //
-// Migration 011 keys both FTS5 tables on their PARENT ROW'S ROWID:
-// `thread_fts.rowid == orbital_threads.rowid`, same for replies. That makes a
-// cheap delete possible (the 005 triggers deleted by an UNINDEXED column, a
-// full FTS scan per row — 42.9 s for 1 000 threads), and it makes two write
-// shapes unsafe:
+// THE RATIONALE IS NOT REPEATED HERE. Migration 011 keys both FTS5 tables on
+// their parent row's rowid (`thread_fts.rowid == orbital_threads.rowid`, same
+// for replies); why that is required, what breaks it, and why the damage is on
+// the WRITE side rather than in search is documented once, in
+// `src/database/migrations/011_fts_rowid_keyed.ts`. Read that file before
+// changing anything below. What follows is only the inventory of what each arm
+// matches and why it is scoped the way it is.
 //
-//  (a) `REPLACE INTO orbital_threads|orbital_replies`, with or without the
-//      `INSERT OR` prefix — SQLite accepts both spellings of the same
-//      statement. REPLACE deletes the row and inserts a new one, which takes a
-//      NEW rowid, so the old FTS row is orphaned PERMANENTLY — nothing can
-//      delete a rowid that no longer exists, and `recursive_triggers` is OFF
-//      so the `_ad` trigger never fires on the delete half either.
-//      `saveThread`/`saveReply` use `INSERT … ON CONFLICT(id) DO UPDATE SET …`,
-//      which keeps the rowid.
+//  (a) `no-replace` — `REPLACE INTO orbital_threads|orbital_replies`, with or
+//      without the `INSERT OR` prefix (SQLite accepts both spellings of the
+//      same statement), anywhere in src/. The remedy is
+//      `INSERT … ON CONFLICT(id) DO UPDATE SET …`, which keeps the rowid.
 //
-//  (b) Any direct write to `thread_fts` / `reply_fts` from outside
-//      `src/database/migrations/`. The index is trigger-maintained; a hand
-//      INSERT/REPLACE/UPDATE/DELETE (or an FTS5 command like
-//      `VALUES('rebuild')`) can write a row at a rowid no parent owns, and such
-//      an orphan costs a stale search hit. Reads (`WHERE thread_fts MATCH ?`)
-//      are untouched by this clause — searchRepository.ts is expected to query
-//      both tables.
+//  (b) `no-direct-write` — any INSERT/REPLACE/UPDATE/DELETE on `thread_fts` /
+//      `reply_fts` from outside `src/database/migrations/`. The index is
+//      trigger-maintained; a hand-written row can sit at a rowid no parent
+//      owns. Reads (`WHERE thread_fts MATCH ?`) are untouched by this clause —
+//      searchRepository.ts is expected to query both tables.
 //
-//  (c) A migration AFTER 011 that renumbers the parent rowids without
-//      rebuilding FTS in the same migration: the 12-step table rebuild
-//      (`CREATE TABLE orbital_…_new` … `RENAME TO orbital_…`) that 003/004 use,
-//      or a `VACUUM`. Both parent tables have a TEXT PRIMARY KEY, so their
-//      rowid is implicit and SQLite is free to reassign it. Afterwards `_ad`
-//      and `_au` delete by a rowid that now belongs to a DIFFERENT row, so they
-//      clear or overwrite an unrelated thread's index entry while the stale
-//      plaintext of the row they meant to touch survives in the index. The
-//      remedy is to re-run 011's rebuild block (`INSERT INTO thread_fts(rowid,
-//      …)` and `INSERT INTO reply_fts(rowid, …)`) in that same migration.
+//  (c) `rebuild-needs-fts` — a migration AFTER 011 that renumbers the parent
+//      rowids must rebuild FTS in the SAME migration (`INSERT INTO
+//      thread_fts(rowid, …)` and `INSERT INTO reply_fts(rowid, …)`, 011's own
+//      block). The arm matches the ACT, not a naming convention, because there
+//      is more than one spelling of a parent-table rebuild (#1040 review fold):
+//        - a copy-aside rebuild: `CREATE TABLE orbital_threads_new` … `RENAME
+//          TO orbital_threads` (what 003/004 do);
+//        - a RENAME-ASIDE rebuild: `ALTER TABLE orbital_threads RENAME TO
+//          orbital_threads_old`, then `CREATE TABLE orbital_threads` under the
+//          original name — the shape the first version of this arm missed
+//          entirely, because it anchored on the `_new` suffix and on a `RENAME
+//          TO` whose target was EXACTLY `orbital_threads`;
+//        - a DROP + CREATE of the same name;
+//        - a `VACUUM`, which may renumber an implicit rowid in place;
+//        - a `DROP TRIGGER` of any of the six 011 FTS triggers, which is the
+//          first step of every one of those rebuilds (the triggers reference
+//          the table being replaced).
+//      Hence `CREATE TABLE … orbital_(threads|replies)\w*` and `RENAME TO` /
+//      `DROP TABLE … orbital_(threads|replies)\w*`: the `\w*` is what admits
+//      `_new`, `_old` and the bare name in one pattern. A new table whose name
+//      merely STARTS with one of those (`orbital_threads_archive`) is reported
+//      too; that over-reports toward safety and is answered by including 011's
+//      rebuild block or renaming the table.
 //
-//      Scoped to numbered migration files whose `NNN_` prefix is ABOVE 011:
-//      004 performs exactly this rebuild and predates the invariant, so a
-//      whole-directory arm would be permanently red against a file no device
-//      can re-run any other way. Scoped by filename rather than by the
-//      `VERSION` export so the check stays textual (no import, no eval), and
-//      because the filename prefix is the order `migrations/index.ts` applies
-//      them in.
+//  (c2) `triggers-restored` — a post-011 migration that drops any of the six
+//      FTS triggers must CREATE that same trigger again in the same migration.
+//      The rebuild INSERTs do not cover this: a migration can re-index every
+//      existing row correctly and still leave the index permanently frozen for
+//      every write that follows, which no later read can detect. (011 itself is
+//      below the version floor and is where the six triggers come from.)
 //
-//  (d) A `VACUUM` anywhere in src/ outside `src/database/migrations/`. Nothing
-//      in the app runs one today; the point of the arm is that a maintenance
-//      helper added later cannot quietly renumber the rowids at runtime, where
-//      no migration gets a chance to rebuild FTS afterwards.
+//      Arm (c)/(c2) are scoped to numbered migration files whose `NNN_` prefix
+//      is ABOVE 011: 004 performs exactly this rebuild and predates the
+//      invariant, so a whole-directory arm would be permanently red against a
+//      file no device can re-run any other way. Scoped by filename rather than
+//      by the `VERSION` export so the check stays textual (no import, no eval),
+//      and because the filename prefix is the order `migrations/index.ts`
+//      applies them in.
+//
+//  (d) `no-vacuum` — a `VACUUM` anywhere in src/ outside
+//      `src/database/migrations/`. Nothing in the app runs one today; the point
+//      of the arm is that a maintenance helper added later cannot quietly
+//      renumber the rowids at runtime, where no migration gets a chance to
+//      rebuild FTS afterwards.
 //
 // The write regexes are whitespace-tolerant across NEWLINES, because the real
 // form is a multi-line template literal in a repository (`INSERT OR REPLACE
 // INTO orbital_threads\n    (id, …)`), and mutation-tested in exactly that
-// shape. Arms (c) and (d) match against the file with `//` line comments and
-// JSDoc continuation lines stripped, so prose about a rebuild does not trip
+// shape. Arms (c), (c2) and (d) match against the file with `//` line comments
+// and JSDoc continuation lines stripped, so prose about a rebuild does not trip
 // them; `--` comments INSIDE a migration's SQL template literal still count,
 // which errs toward reporting.
 //
-// Test files are exempt from all four: `migrations.ddl.test.ts` deliberately
+// Test files are exempt from every arm: `migrations.ddl.test.ts` deliberately
 // executes the REPLACE form (the leg that documents the orphan it creates) and
 // writes stray FTS rows by hand to prove the triggers tolerate them.
 // ---------------------------------------------------------------------------
@@ -7318,6 +7335,7 @@ const FTS_COUPLING_ISSUE = '#923';
 const FTS_REPLACE_RULE = 'fts-rowid-coupling-no-replace';
 const FTS_DIRECT_WRITE_RULE = 'fts-rowid-coupling-no-direct-write';
 const FTS_REBUILD_RULE = 'fts-rowid-coupling-rebuild-needs-fts';
+const FTS_TRIGGERS_RULE = 'fts-rowid-coupling-triggers-restored';
 const FTS_VACUUM_RULE = 'fts-rowid-coupling-no-vacuum';
 const FTS_MIGRATIONS_DIR = join(SRC, 'database', 'migrations');
 const THREAD_REPO = join(SRC, 'database', 'repositories', 'threadRepository.ts');
@@ -7333,15 +7351,24 @@ const FTS_DIRECT_WRITE_RE =
 /** `src/database/migrations/012_foo.ts` -> `12`; `index.ts` -> no match. */
 const FTS_MIGRATION_FILE_RE = /(?:^|\/)(\d+)_[^/]*\.ts$/;
 
-/** The three ways a migration can renumber an implicit parent rowid. */
+/**
+ * Every way a migration can renumber an implicit parent rowid, matched as the
+ * ACT rather than by a naming convention — `\w*` admits `orbital_threads`,
+ * `orbital_threads_new` and `orbital_threads_old` in one pattern, which is what
+ * makes the rename-aside rebuild reachable (see the clause header).
+ */
 const FTS_ROWID_RENUMBER_RES = [
   [
-    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?orbital_(?:threads|replies)_new\b/i,
-    'a parent-table rebuild (`CREATE TABLE orbital_…_new`)',
+    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`[]?orbital_(?:threads|replies)\w*/i,
+    'a parent-table rebuild (`CREATE TABLE orbital_threads|orbital_replies…`, including the `_new` copy-aside and a DROP+CREATE of the same name)',
   ],
   [
-    /RENAME\s+TO\s+orbital_(?:threads|replies)\b/i,
-    'a parent-table rebuild (`RENAME TO orbital_…`)',
+    /(?:RENAME\s+TO|DROP\s+TABLE(?:\s+IF\s+EXISTS)?)\s+["'`[]?orbital_(?:threads|replies)\w*/i,
+    'a parent-table rebuild (`RENAME TO` / `DROP TABLE` of orbital_threads|orbital_replies, including the `_old` rename-aside)',
+  ],
+  [
+    /DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?:thread|reply)_fts_(?:ai|au|ad)\b/i,
+    'a DROP of one of the six 011 FTS triggers (the first step of every parent-table rebuild)',
   ],
   [/\bVACUUM\b/i, 'a `VACUUM`'],
 ];
@@ -7349,6 +7376,20 @@ const FTS_ROWID_RENUMBER_RES = [
 const FTS_THREAD_REBUILD_RE = /INSERT\s+INTO\s+thread_fts\s*\(\s*rowid\b/i;
 const FTS_REPLY_REBUILD_RE = /INSERT\s+INTO\s+reply_fts\s*\(\s*rowid\b/i;
 const FTS_VACUUM_RE = /\bVACUUM\b/i;
+
+/** The six triggers migration 011 creates. A post-011 DROP must be paired. */
+const FTS_TRIGGER_NAMES = [
+  'thread_fts_ai',
+  'thread_fts_au',
+  'thread_fts_ad',
+  'reply_fts_ai',
+  'reply_fts_au',
+  'reply_fts_ad',
+];
+const ftsTriggerDropRe = (name) =>
+  new RegExp(`DROP\\s+TRIGGER\\s+(?:IF\\s+EXISTS\\s+)?${name}\\b`, 'i');
+const ftsTriggerCreateRe = (name) =>
+  new RegExp(`CREATE\\s+TRIGGER\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${name}\\b`, 'i');
 
 /**
  * Blank out `//` line comments and JSDoc continuation lines, preserving line
@@ -7411,6 +7452,21 @@ for (const file of allFiles) {
     const numbered = FTS_MIGRATION_FILE_RE.exec(rel);
     if (!numbered || Number(numbered[1]) <= FTS_ROWID_MIGRATION) continue;
 
+    // Arm (c2): a dropped FTS trigger must be re-created in the same
+    // migration. Independent of the rebuild INSERTs below — re-indexing every
+    // existing row does nothing for the writes that come after, and a missing
+    // trigger is silent in every read.
+    for (const name of FTS_TRIGGER_NAMES) {
+      if (!ftsTriggerDropRe(name).test(code)) continue;
+      if (ftsTriggerCreateRe(name).test(code)) continue;
+      report(
+        file,
+        lineOfIndex(code, code.search(ftsTriggerDropRe(name))),
+        FTS_TRIGGERS_RULE,
+        `this migration drops \`${name}\` and never re-creates it. The 011 triggers are the ONLY writers of thread_fts/reply_fts, so after this migration that half of the index stops being maintained — every later insert, update or delete leaves search stale, and no read can tell. Re-create the trigger (011's body, keyed on the parent rowid) in this same migration (${FTS_COUPLING_ISSUE})`,
+      );
+    }
+
     const hit = FTS_ROWID_RENUMBER_RES.find(([re]) => re.test(code));
     if (!hit) continue;
 
@@ -7450,9 +7506,19 @@ for (const file of allFiles) {
 // The UPSERT is matched INSIDE the `SAVE_*_SQL` template literal, not anywhere
 // in the file: a whole-file regex is satisfied by a docstring that spells the
 // phrase out, and both of these files have docstrings that do exactly that.
-// A template literal carrying an interpolation (`${…}`) does not match, which
-// is intended — the statement these legs bind has to be static.
+//
+// An INTERPOLATED literal is reported explicitly (#1040 review fold). The
+// extraction below is `\`([^\`]*)\``, which happily captures a body containing
+// `${…}` — so the older comment claiming such a literal "does not match" was
+// simply false, and an interpolated statement would have passed the UPSERT
+// check on the strength of its static half. The statement has to be static for
+// two reasons: `migrations.ddl.test.ts` BINDS this exact string against
+// node:sqlite (an interpolation there is a different statement from the one the
+// device runs), and an interpolated table name or conflict target could turn
+// the UPSERT back into a rowid-reassigning write without changing a character
+// the regex sees.
 const SAVE_SQL_UPSERT_RE = /ON\s+CONFLICT\s*\(\s*id\s*\)\s+DO\s+UPDATE\s+SET/i;
+const SAVE_SQL_INTERPOLATION_RE = /\$\{/;
 
 for (const [repo, exportName] of [
   [THREAD_REPO, 'SAVE_THREAD_SQL'],
@@ -7479,6 +7545,15 @@ for (const [repo, exportName] of [
     continue;
   }
 
+  if (SAVE_SQL_INTERPOLATION_RE.test(literal[1])) {
+    report(
+      repo,
+      lineOfIndex(text, literal.index),
+      FTS_REPLACE_RULE,
+      `\`${exportName}\` is an INTERPOLATED template literal — it must be a static string. \`migrations.ddl.test.ts\` binds this exact statement against node:sqlite, so an interpolation makes the tested statement a different one from the statement the device runs, and an interpolated table name or conflict target can reinstate a rowid-reassigning write while still reading as an UPSERT (${FTS_COUPLING_ISSUE})`,
+    );
+  }
+
   if (!SAVE_SQL_UPSERT_RE.test(literal[1])) {
     report(
       repo,
@@ -7487,6 +7562,451 @@ for (const [repo, exportName] of [
       `no \`ON CONFLICT(id) DO UPDATE SET\` inside \`${exportName}\` — the rowid-preserving UPSERT is what migration 011's FTS keying requires, and a mention in a comment is not one (${FTS_COUPLING_ISSUE})`,
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// 37. prune-mode-gate (#923 §7d)
+//
+// The local thread prune can destroy local content, so WHETHER it may is a
+// compile-time constant in git — never a value that can arrive at runtime, and
+// the one gate that reads it stays where it is. Six arms hold that line.
+//
+//  (a) The two constants in `src/config/pruneMode.ts` must keep the shape
+//      `export const NAME: TYPE = __DEV__ ? <nullary call>() : <safe default>;`
+//      — `__DEV__` IMMEDIATELY followed by `?`, so it is the ONLY test in the
+//      expression, and the false arm a literal safe default (`'dry-run'`, and
+//      the 24 h age constant). Three mistakes this catches: flipping the false
+//      arm to `'on'`; adding a second test (`__DEV__ && Config.X ? …`), which
+//      is exactly how a runtime value reaches a Release build; and dropping
+//      the type annotation, which would let the constant widen to `string`
+//      and silently accept an unvalidated value.
+//
+//      The regex is whitespace-tolerant across NEWLINES because the real form
+//      of the age constant IS wrapped over three lines, and both arms are
+//      mutation-tested in that shape.
+//
+//  (b) `Config.PRUNE_*` may be read in `src/config/env.ts` and nowhere else:
+//      that file is the single importer of react-native-config, and
+//      `pruneMode.ts` reads the raw strings from it so the validation and the
+//      `__DEV__` gate have one home. The same arm covers TRACKED env files —
+//      a committed `PRUNE_MODE=on` would hand every build made from this
+//      checkout (CI, TestFlight, Play, smoke) the destructive mode, which is
+//      the one thing the constant exists to prevent. The untracked
+//      `.env.prune.local` the `on` smoke uses is unaffected, by construction:
+//      the tracked set is read from `.gitignore`'s own `!.env…` negations, so
+//      adding a tracked env file to the repo adds it to this check too.
+//
+//  (c) `src/services/threadPrune.ts` holds EXACTLY ONE `PRUNE_MODE !== 'on'`
+//      gate, inside `confirmAndPrune`, and it precedes every destructive call
+//      in that function (`quarantineThread`, `hardDelete`, `purgeThreads`).
+//      One gate is the design decision, not an accident: the measured path has
+//      to be the shipped path, so `dry-run` must execute every line above the
+//      gate and none below it. A SECOND gate would create a path whose
+//      measurement says nothing about the path that ships, and a gate that
+//      moved BELOW a write would make `dry-run` destructive. The window is
+//      anchored and declaration-counted (the 29.8.2 pattern), and all three
+//      destructive calls must be found in it — otherwise "the gate comes
+//      first" passes vacuously the moment one of them moves out.
+//
+//      `removeThreadsLocally` writes without a gate of its own ON PURPOSE: it
+//      is reached only through `hardDelete`, which is below the gate. That is
+//      why the position check is scoped to `confirmAndPrune` rather than to
+//      the file — a file-wide "gate before the first write" would be false on
+//      the shipped tree, which is the shape of check that gets deleted.
+//
+//  (d) IMPORTER ALLOWLISTS. `deleteThreadsWithReplies` (the one destructive DB
+//      write) and `quarantineThread` (the one function that starts the delete
+//      clock and counts a confirmation) may be NAMED, in code, only by their
+//      own repository and by `threadPrune.ts`. Name-based rather than
+//      import-shape-based so one rule covers all five evasions at once: a
+//      plain named import, an `as` alias, a re-export, a namespace member
+//      access, and a dynamic `require(…).quarantineThread` — every one of
+//      them has to write the symbol's own name somewhere.
+//
+//      The screen's 404 exit is the reason (c)'s twin exists: an uncontrolled
+//      404 may reach `recordThreadCheck`, which hides nothing and counts
+//      nothing, and may NEVER reach `quarantineThread` — one screen 404 plus
+//      one controlled engine 404 would otherwise satisfy §7c's "a second
+//      explicit 404".
+//
+//  (e) `threadPrune.ts` and `threadPrunePass.ts` never mention
+//      `threadService`, in any import form. The dependency runs one way —
+//      the service builds the context and calls the engine — and a back-edge
+//      would both cycle the module graph and let the engine resolve the orbit
+//      gate for itself, which is exactly the decision the service re-checks
+//      per await. Comment-stripped, because all three files document the rule
+//      in prose.
+//
+//  (f) `setPruneSessionStartedAtForTesting` is named nowhere in `src/` outside
+//      tests, except by its own `export function` line. It moves the session
+//      bound that §7c's "an earlier app session" clause reads, so a call from
+//      shipped code could make a quarantine written seconds ago look like last
+//      week's.
+//
+// NOT re-stated here: the ban on `INSERT OR REPLACE INTO orbital_(threads|
+// replies)` and on direct FTS writes outside `src/database/migrations/`.
+// Clause 36 (fts-rowid-coupling, PR B1) already owns both, whitespace- and
+// newline-tolerant, with the test-file exemption and the non-vacuity legs.
+// ---------------------------------------------------------------------------
+
+const PRUNE_ISSUE = '#923';
+const PRUNE_SHAPE_RULE = 'prune-mode-constant-shape';
+const PRUNE_READER_RULE = 'prune-config-single-reader';
+const PRUNE_MODE_FILE = join(SRC, 'config', 'pruneMode.ts');
+const PRUNE_CONFIG_OWNER = join(SRC, 'config', 'env.ts');
+
+/** `export const NAME: TYPE = __DEV__ ? someFn() : FALLBACK;` */
+const pruneConstantShapeRe = (name, type, fallback) =>
+  new RegExp(
+    `export\\s+const\\s+${name}\\s*:\\s*${type}\\s*=\\s*__DEV__\\s*\\?\\s*` +
+      `[A-Za-z_$][\\w$]*\\s*\\(\\s*\\)\\s*:\\s*${fallback}\\s*;`,
+  );
+
+const PRUNE_CONSTANT_SHAPES = [
+  ['PRUNE_MODE', 'PruneMode', "'dry-run'", "the 'dry-run' literal"],
+  [
+    'PRUNE_QUARANTINE_AGE_MS',
+    'number',
+    'PRUNE_QUARANTINE_AGE_DEFAULT_MS',
+    'the 24 h default constant',
+  ],
+];
+
+/** The mode union itself — without it, the annotation arm passes vacuously. */
+const PRUNE_MODE_UNION_RE =
+  /export\s+type\s+PruneMode\s*=\s*'off'\s*\|\s*'dry-run'\s*\|\s*'on'\s*;/;
+
+let pruneModeText = null;
+try {
+  pruneModeText = readFileSync(PRUNE_MODE_FILE, 'utf8');
+} catch {
+  report(
+    PRUNE_MODE_FILE,
+    1,
+    PRUNE_SHAPE_RULE,
+    `file is missing — it owns the prune's mode gate, and every other check in this clause passes vacuously without it (${PRUNE_ISSUE})`,
+  );
+}
+
+if (pruneModeText !== null) {
+  if (!PRUNE_MODE_UNION_RE.test(pruneModeText)) {
+    report(
+      PRUNE_MODE_FILE,
+      1,
+      PRUNE_SHAPE_RULE,
+      `no \`export type PruneMode = 'off' | 'dry-run' | 'on';\` — the union is what makes the annotation on PRUNE_MODE a real constraint (${PRUNE_ISSUE})`,
+    );
+  }
+
+  for (const [name, type, fallback, fallbackLabel] of PRUNE_CONSTANT_SHAPES) {
+    if (pruneConstantShapeRe(name, type, fallback).test(pruneModeText)) continue;
+    report(
+      PRUNE_MODE_FILE,
+      lineOfIndex(pruneModeText, Math.max(pruneModeText.indexOf(`const ${name}`), 0)),
+      PRUNE_SHAPE_RULE,
+      `\`${name}\` is not \`export const ${name}: ${type} = __DEV__ ? <fn>() : ${fallback};\` any more. That exact shape is the safeguard: \`__DEV__\` must be the ONLY test in the expression (a second one is how a runtime value reaches a Release build), the false arm must be ${fallbackLabel}, and the annotation must stay so the value cannot widen past its validated type (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+// (b) One reader for Config.PRUNE_*, in src/ and in every tracked env file.
+const PRUNE_CONFIG_READ_RE = /\bConfig\s*\.\s*PRUNE_[A-Z0-9_]*/g;
+
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (file === PRUNE_CONFIG_OWNER) continue;
+
+  // Comment-stripped (clause 36's `stripJsComments`, which preserves line
+  // numbers): this clause's own documentation names `Config.PRUNE_MODE` in
+  // prose, and so does the test helper's docstring. A commented-out read is
+  // not a read.
+  const text = stripJsComments(readFileSync(file, 'utf8'));
+  PRUNE_CONFIG_READ_RE.lastIndex = 0;
+  let m;
+  while ((m = PRUNE_CONFIG_READ_RE.exec(text)) !== null) {
+    report(
+      file,
+      lineOfIndex(text, m.index),
+      PRUNE_READER_RULE,
+      `\`${m[0].replace(/\s+/g, '')}\` outside ${relative('.', PRUNE_CONFIG_OWNER)} — that file is the single importer of react-native-config, and \`src/config/pruneMode.ts\` reads the raw strings FROM it so the validation and the \`__DEV__\` gate have exactly one home (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+/** The tracked env files, per `.gitignore`'s own `!.env…` negations. */
+const trackedEnvFiles = (() => {
+  let ignoreText;
+  try {
+    ignoreText = readFileSync('.gitignore', 'utf8');
+  } catch {
+    return [];
+  }
+  return ignoreText
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /^!\.env/.test(line))
+    .map((line) => line.slice(1));
+})();
+
+const PRUNE_ENV_KEY_RE = /^\s*(PRUNE_[A-Z0-9_]*)\s*=/m;
+
+for (const envFile of trackedEnvFiles) {
+  let text;
+  try {
+    text = readFileSync(envFile, 'utf8');
+  } catch {
+    continue; // listed in .gitignore but absent from the checkout
+  }
+  const hit = PRUNE_ENV_KEY_RE.exec(text);
+  if (!hit) continue;
+  report(
+    envFile,
+    lineOfIndex(text, hit.index),
+    PRUNE_READER_RULE,
+    `\`${hit[1]}\` in a TRACKED env file — react-native-config bakes env values at build time, so a committed prune key would hand every build made from this checkout (CI, TestFlight, Play, smoke) whatever it says. The \`on\` smoke uses an UNTRACKED .env.prune.local instead (${PRUNE_ISSUE})`,
+  );
+}
+
+// (c) One gate in the engine, and it comes before every destructive call in
+// the function that holds it.
+const PRUNE_GATE_RULE = 'prune-mode-single-gate';
+const PRUNE_ENGINE_FILE = join(SRC, 'services', 'threadPrune.ts');
+const PRUNE_PASS_FILE = join(SRC, 'services', 'threadPrunePass.ts');
+
+/**
+ * The calls `dry-run` must not reach. All three live in `confirmAndPrune`;
+ * `removeThreadsLocally`'s own writes are below `hardDelete`, which is below
+ * the gate (see the clause header on why this is scoped to one function).
+ */
+const PRUNE_DESTRUCTIVE_CALLS = [
+  ['quarantineThread(', 'the §7b quarantine write'],
+  ['hardDelete(', 'the §7c hard-delete stage'],
+  ['purgeThreads(', 'the store hide'],
+];
+
+const PRUNE_GATE_TOKEN = "if (PRUNE_MODE !== 'on') return;";
+
+let pruneEngineCode = null;
+try {
+  pruneEngineCode = stripJsComments(readFileSync(PRUNE_ENGINE_FILE, 'utf8'));
+} catch {
+  report(
+    PRUNE_ENGINE_FILE,
+    1,
+    PRUNE_GATE_RULE,
+    `file is missing — it owns the §7d gate and the only destructive writes the prune makes, so every arm below passes vacuously without it (${PRUNE_ISSUE})`,
+  );
+}
+
+if (pruneEngineCode !== null) {
+  // File-wide: exactly one `!== 'on'` gate. A second one is a second path, and
+  // only one of the two can be the path `dry-run` measured.
+  const pruneGates = (pruneEngineCode.match(/PRUNE_MODE\s*!==\s*'on'/g) ?? []).length;
+  if (pruneGates !== 1) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `${pruneGates} \`PRUNE_MODE !== 'on'\` gates — EXACTLY ONE is allowed. The whole measurement argument for shipping \`dry-run\` is that the measured path is the shipped path: every line above the gate runs in both modes and every line below it runs in neither. A second gate creates a path whose dry-run numbers describe something else (${PRUNE_ISSUE})`,
+    );
+  }
+
+  // Anchored window + declaration count (the 29.8.2 pattern): an unanchored
+  // match can be a nested decoy, and a second top-level declaration wins at
+  // runtime while this arm keeps reading the first.
+  const pruneFnDecls = (
+    pruneEngineCode.match(/\b(?:function|const|let|var)\s+confirmAndPrune\b/g) ?? []
+  ).length;
+  if (pruneFnDecls !== 1) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `${pruneFnDecls} declarations of \`confirmAndPrune\` — exactly one is allowed, because this arm and every caller must be reading the same function body (${PRUNE_ISSUE})`,
+    );
+  }
+
+  const pruneWindow = /^async function confirmAndPrune\([\s\S]*?\n\}/m.exec(pruneEngineCode);
+  if (pruneWindow === null) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `no top-level \`async function confirmAndPrune(\` — it was renamed, removed or converted to an arrow const, and the gate-position arm below would pass vacuously (${PRUNE_ISSUE})`,
+    );
+  } else {
+    const body = pruneWindow[0];
+    const bodyLine = lineOfIndex(pruneEngineCode, pruneWindow.index);
+    // Whitespace-insensitive: Prettier's line breaking must not decide whether
+    // the rule holds. The TOKEN ORDER is what is pinned.
+    const flat = body.replace(/\s+/g, ' ');
+    const gateAt = flat.indexOf(PRUNE_GATE_TOKEN);
+
+    if (gateAt === -1) {
+      report(
+        PRUNE_ENGINE_FILE,
+        bodyLine,
+        PRUNE_GATE_RULE,
+        `\`confirmAndPrune\` no longer contains \`${PRUNE_GATE_TOKEN}\` — the gate moved out of the function that makes the destructive calls, so nothing stops \`dry-run\` from reaching them (${PRUNE_ISSUE})`,
+      );
+    }
+
+    // Any OTHER mode test in this function is a second gate by another
+    // spelling (`=== 'on'` guarding a destructive block reads the same way).
+    const bodyModeReads = (flat.match(/PRUNE_MODE/g) ?? []).length;
+    if (bodyModeReads !== 1) {
+      report(
+        PRUNE_ENGINE_FILE,
+        bodyLine,
+        PRUNE_GATE_RULE,
+        `${bodyModeReads} \`PRUNE_MODE\` reads inside \`confirmAndPrune\` — exactly one, the gate, is allowed. A second test (an \`=== 'on'\` block, say) is a second path through the stage, whatever it is spelled (${PRUNE_ISSUE})`,
+      );
+    }
+
+    for (const [call, label] of PRUNE_DESTRUCTIVE_CALLS) {
+      const callAt = flat.indexOf(call);
+      if (callAt === -1) {
+        // NON-VACUITY. "The gate comes first" is trivially true of a call that
+        // is not there; moving one out of this function is what has to be
+        // reported, not passed over.
+        report(
+          PRUNE_ENGINE_FILE,
+          bodyLine,
+          PRUNE_GATE_RULE,
+          `\`${call}\` (${label}) is no longer called in \`confirmAndPrune\` — it moved to a function this arm does not read, and the gate no longer stands in front of it (${PRUNE_ISSUE})`,
+        );
+        continue;
+      }
+      if (gateAt !== -1 && callAt < gateAt) {
+        report(
+          PRUNE_ENGINE_FILE,
+          bodyLine,
+          PRUNE_GATE_RULE,
+          `\`${call}\` (${label}) is called BEFORE \`${PRUNE_GATE_TOKEN}\` — that makes \`dry-run\` destructive, which is the one thing the shipped mode promises it is not (${PRUNE_ISSUE})`,
+        );
+      }
+    }
+  }
+}
+
+// (d) Importer allowlists for the two functions that can lose content.
+const PRUNE_IMPORTER_RULE = 'prune-destructive-importer';
+
+const PRUNE_ALLOWLISTED_SYMBOLS = [
+  [
+    'deleteThreadsWithReplies',
+    join(SRC, 'database', 'repositories', 'threadRepository.ts'),
+    'the ONE destructive DB write (one `BEGIN IMMEDIATE`, replies before threads, ROLLBACK and rethrow)',
+  ],
+  [
+    'quarantineThread',
+    join(SRC, 'database', 'repositories', 'threadQuarantineRepository.ts'),
+    "the ONE function that writes `first_404_at_ms` and increments `confirmations` — i.e. that starts the delete clock and feeds §7c's \"a second explicit 404\"",
+  ],
+];
+
+for (const [symbol, owner, what] of PRUNE_ALLOWLISTED_SYMBOLS) {
+  const symbolRe = new RegExp(`\\b${symbol}\\b`, 'g');
+  let seenInOwner = false;
+
+  for (const file of allFiles) {
+    const rel = relative('.', file);
+    if (isFtsTestFile(rel)) continue;
+
+    // Comment-stripped: this clause, the repository and the engine all name
+    // both symbols in prose, and a docstring reference is not a call.
+    const text = stripJsComments(readFileSync(file, 'utf8'));
+    symbolRe.lastIndex = 0;
+    const hit = symbolRe.exec(text);
+    if (hit === null) continue;
+
+    if (file === owner) {
+      seenInOwner = true;
+      continue;
+    }
+    if (file === PRUNE_ENGINE_FILE) continue;
+
+    report(
+      file,
+      lineOfIndex(text, hit.index),
+      PRUNE_IMPORTER_RULE,
+      `\`${symbol}\` is named outside ${relative('.', owner)} and src/services/threadPrune.ts — it is ${what}, and the engine is the only caller that reaches it behind a positive control, the session bound and the age window. Matched by NAME, so an \`as\` alias, a re-export, a namespace member access and a \`require(…).${symbol}\` all land here (${PRUNE_ISSUE})`,
+    );
+  }
+
+  if (!seenInOwner) {
+    report(
+      owner,
+      1,
+      PRUNE_IMPORTER_RULE,
+      `\`${symbol}\` is not declared in ${relative('.', owner)} any more — it was renamed or moved, and this allowlist now guards a name nothing uses (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+// (e) The engine never depends on the service. One direction only.
+const PRUNE_LAYERING_RULE = 'prune-engine-no-service-import';
+
+for (const file of [PRUNE_ENGINE_FILE, PRUNE_PASS_FILE]) {
+  let text;
+  try {
+    text = stripJsComments(readFileSync(file, 'utf8'));
+  } catch {
+    report(
+      file,
+      1,
+      PRUNE_LAYERING_RULE,
+      `file is missing — the prune's layering cannot be checked without it (${PRUNE_ISSUE})`,
+    );
+    continue;
+  }
+  const hit = /\bthreadService\b/.exec(text);
+  if (hit === null) continue;
+  report(
+    file,
+    lineOfIndex(text, hit.index),
+    PRUNE_LAYERING_RULE,
+    `\`threadService\` is named in code here — the dependency runs ONE way: the service builds the \`PruneRunContext\` and calls the engine. A back-edge cycles the module graph and lets the engine resolve the orbit gate, the walk epoch and the suspended flag for itself, which are exactly the facts the service re-checks after every await. Matched by name, so \`import … from './threadService'\`, a dynamic \`require\` and \`import('../services/threadService')\` all land here (${PRUNE_ISSUE})`,
+  );
+}
+
+// (f) The session-bound test seam is never reachable from shipped code.
+const PRUNE_SEAM_RULE = 'prune-test-seam-unused';
+const PRUNE_SEAM = 'setPruneSessionStartedAtForTesting';
+const PRUNE_SEAM_DECL_RE = new RegExp(`export function ${PRUNE_SEAM}\\(`);
+
+let pruneSeamDeclared = false;
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (isFtsTestFile(rel)) continue;
+
+  const text = stripJsComments(readFileSync(file, 'utf8'));
+  // The declaration itself is the one allowed occurrence, and only in the
+  // engine. Everything else — an import, an alias, a call — is reported.
+  const withoutDecl = text.replace(PRUNE_SEAM_DECL_RE, (match) => {
+    if (file === PRUNE_ENGINE_FILE) {
+      pruneSeamDeclared = true;
+      return ' '.repeat(match.length);
+    }
+    return match;
+  });
+  const hit = new RegExp(`\\b${PRUNE_SEAM}\\b`).exec(withoutDecl);
+  if (hit === null) continue;
+  report(
+    file,
+    lineOfIndex(withoutDecl, hit.index),
+    PRUNE_SEAM_RULE,
+    `\`${PRUNE_SEAM}\` is named in non-test source — it moves the session bound that §7c's "the first 404 came from an EARLIER app session" clause reads, so shipped code calling it could make a quarantine written seconds ago look like last week's. Tests and \`testUtils/\` only (${PRUNE_ISSUE})`,
+  );
+}
+
+if (!pruneSeamDeclared) {
+  report(
+    PRUNE_ENGINE_FILE,
+    1,
+    PRUNE_SEAM_RULE,
+    `no \`export function ${PRUNE_SEAM}(\` in ${relative('.', PRUNE_ENGINE_FILE)} — the seam was renamed or removed, and this arm now guards a name nothing uses (the gate suites pin the session bound through it) (${PRUNE_ISSUE})`,
+  );
 }
 
 // ---------------------------------------------------------------------------

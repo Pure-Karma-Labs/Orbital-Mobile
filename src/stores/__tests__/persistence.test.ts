@@ -537,6 +537,76 @@ describe('persist merge — hydration guards', () => {
     expect(merged.conversations['conv-1']).toBe(row);
   });
 
+  // -------------------------------------------------------------------------
+  // #923 §0b — a rehydrated contentRetentionDays is never trusted
+  // -------------------------------------------------------------------------
+
+  it('a rehydrated null contentRetentionDays is stripped (#923 §0b)', () => {
+    const current = useAppStore.getState();
+    // Exactly what every build before #923 persisted for a just-created or
+    // just-joined orbit: a PLACEHOLDER null, which would read as "the server
+    // says this orbit never expires content" — the one value that licenses a
+    // media teardown.
+    const merged = mergePersistedAppState(
+      {
+        conversations: {
+          'orbit-1': {
+            id: 'orbit-1',
+            type: 'group',
+            name: 'Family',
+            memberCount: 3,
+            active: true,
+            lastMessageAt: 1700000000000,
+            unreadCount: 0,
+            lastReadAt: null,
+            createdAt: 900,
+            updatedAt: 900,
+            contentRetentionDays: null,
+          },
+        },
+      },
+      current,
+    );
+
+    const row = merged.conversations['orbit-1'];
+    // Absent, not present-and-undefined: a surviving key could be spread onto
+    // a row that had the server's real value.
+    expect(Object.prototype.hasOwnProperty.call(row, 'contentRetentionDays')).toBe(false);
+    expect(row.contentRetentionDays).toBeUndefined();
+    // Nothing else about the row changes.
+    expect(row.name).toBe('Family');
+    expect(row.lastMessageAt).toBe(1700000000000);
+  });
+
+  it('strips a rehydrated NUMERIC contentRetentionDays too — only this session may write it', () => {
+    const current = useAppStore.getState();
+
+    const merged = mergePersistedAppState(
+      {
+        conversations: {
+          'orbit-1': {
+            id: 'orbit-1',
+            type: 'group',
+            name: 'Family',
+            memberCount: 3,
+            active: true,
+            lastMessageAt: null,
+            unreadCount: 0,
+            lastReadAt: null,
+            createdAt: 900,
+            updatedAt: 900,
+            contentRetentionDays: 30,
+          },
+        },
+      },
+      current,
+    );
+
+    expect(
+      Object.prototype.hasOwnProperty.call(merged.conversations['orbit-1'], 'contentRetentionDays'),
+    ).toBe(false);
+  });
+
   it('leaves a non-object conversations value on its pre-#883 path', () => {
     const current = useAppStore.getState();
 

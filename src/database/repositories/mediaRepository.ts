@@ -249,6 +249,126 @@ export function deleteMedia(id: string): void {
 }
 
 // ============================================================
+// Set-at-a-time media teardown legs (#923)
+// ============================================================
+
+/**
+ * How many ids one statement binds. Mirrors `threadRepository`'s
+ * `ID_CHUNK_SIZE` and the prune's chunk size for the same reason: SQLITE_MAX_
+ * VARIABLE_NUMBER is 999 on the oldest builds this app has shipped against.
+ */
+const MEDIA_ID_CHUNK_SIZE = 200;
+
+/**
+ * The three columns a local teardown needs, and nothing else.
+ *
+ * `local_path` is the RAW stored column — relative on every row written since
+ * #724 — so it must go through `resolveMediaPath` before it reaches `unlink`.
+ * `thumbnail_media_id` is the ONLY link to a video's thumbnail child row: the
+ * child carries NULL `thread_id`/`reply_id`, so neither set query below can
+ * ever find it and the caller has to union it in from the parent rows.
+ */
+export interface MediaTeardownRow {
+  id: string;
+  local_path: string | null;
+  thumbnail_media_id: string | null;
+}
+
+function chunkedTeardownRows(
+  sql: (placeholders: string) => string,
+  ids: readonly string[],
+): MediaTeardownRow[] {
+  if (!isDatabaseInitialized()) return [];
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+
+  const out: MediaTeardownRow[] = [];
+  for (let i = 0; i < unique.length; i += MEDIA_ID_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + MEDIA_ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    out.push(...queryMany<MediaTeardownRow>(sql(placeholders), chunk));
+  }
+  return out;
+}
+
+/**
+ * Every media row attached DIRECTLY to one of these threads (#923).
+ *
+ * Thumbnail children are INCLUDED here (no `is_thumbnail` filter, unlike
+ * `getThreadLevelMedia`): this is a teardown, and a child frame left on disk
+ * is exactly the plaintext residue the teardown exists to destroy. Children
+ * whose parent row is torn down are reached through `thumbnail_media_id`.
+ */
+export function getMediaIdsForThreads(
+  threadIds: readonly string[],
+): MediaTeardownRow[] {
+  return chunkedTeardownRows(
+    (placeholders) =>
+      `SELECT id, local_path, thumbnail_media_id FROM orbital_media
+       WHERE thread_id IN (${placeholders})`,
+    threadIds,
+  );
+}
+
+/**
+ * Every media row attached to a REPLY of one of these threads (#923).
+ *
+ * Reply media carries `thread_id = NULL`, so it is unreachable from
+ * {@link getMediaIdsForThreads}; the JOIN through `orbital_replies` is the
+ * only way to it. `idx_media_reply` / `idx_replies_thread` serve this query.
+ */
+export function getMediaIdsForThreadReplies(
+  threadIds: readonly string[],
+): MediaTeardownRow[] {
+  return chunkedTeardownRows(
+    (placeholders) =>
+      `SELECT m.id AS id, m.local_path AS local_path,
+              m.thumbnail_media_id AS thumbnail_media_id
+       FROM orbital_media m
+       JOIN orbital_replies r ON m.reply_id = r.id
+       WHERE r.thread_id IN (${placeholders})`,
+    threadIds,
+  );
+}
+
+/**
+ * Delete many media rows by id, in chunks (#923).
+ *
+ * The set form of {@link deleteMedia}, for the batched teardown: one statement
+ * per 200 ids instead of one per row. Unknown ids are silently absent, which
+ * is what makes a retried teardown idempotent.
+ */
+export function deleteMediaByIds(ids: readonly string[]): void {
+  if (!isDatabaseInitialized()) return;
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return;
+
+  for (let i = 0; i < unique.length; i += MEDIA_ID_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + MEDIA_ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    execute(`DELETE FROM orbital_media WHERE id IN (${placeholders})`, chunk);
+  }
+}
+
+/**
+ * The teardown columns for a set of media ids (#923).
+ *
+ * Used to resolve the files to unlink BEFORE the rows go, and to pick up a
+ * thumbnail child's own `local_path` — the child is named by its parent, never
+ * by a thread or a reply.
+ */
+export function getMediaTeardownRowsByIds(
+  ids: readonly string[],
+): MediaTeardownRow[] {
+  return chunkedTeardownRows(
+    (placeholders) =>
+      `SELECT id, local_path, thumbnail_media_id FROM orbital_media
+       WHERE id IN (${placeholders})`,
+    ids,
+  );
+}
+
+// ============================================================
 // Archive-confirm helpers
 // ============================================================
 

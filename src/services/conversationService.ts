@@ -30,6 +30,7 @@ import { maxTimestamp } from '../utils/threadActivity';
 import { useAppStore } from '../stores/useAppStore';
 import { isDatabaseInitialized, getDatabase } from '../database/connection';
 import { getConversationIdsWithThreads, deleteThreadsForConversation } from '../database/repositories/threadRepository';
+import { clearQuarantine } from '../database/repositories/threadQuarantineRepository';
 import { deleteRepliesForConversation } from '../database/repositories/replyRepository';
 import type { Contact, Conversation } from '../types/store';
 import type { DmResponse, GroupMember, GroupResponse } from '../types/api';
@@ -254,10 +255,19 @@ async function mapGroupResponse(response: GroupResponse): Promise<Conversation> 
     createdAt: new Date(response.joinedAt).getTime(),
     updatedAt: new Date(response.joinedAt).getTime(),
     isCreator: response.isCreator,
-    // Absent collapses to null like every other group field here: the server
-    // partition is replaced verbatim on each load, so there is no
-    // absent-vs-null contract to preserve (#926, consumed by #928).
-    contentRetentionDays: response.contentRetentionDays ?? null,
+    // PASSED THROUGH UNCHANGED, never `?? null` (#923 §0b). This field is the
+    // only licence for a destructive media teardown, so its three states must
+    // stay distinguishable: `number` = this orbit expires content, `null` = the
+    // server says it never does, `undefined` = NOT LOADED. The old `?? null`
+    // collapsed "not loaded" into "never expires", which is the one direction
+    // that can destroy a member's media.
+    //
+    // In practice the server always sends the field — `groupService.getUserGroups`
+    // selects `g.content_retention_days` and collapses an absent column to
+    // `null` itself (Backend groupService.js:598) — so this read is `number |
+    // null` on every response the list route has ever returned. The pass-through
+    // is what makes that a contract rather than a coincidence.
+    contentRetentionDays: response.contentRetentionDays,
   };
 }
 
@@ -391,6 +401,15 @@ export async function loadConversations(): Promise<void> {
           db.executeSync('ROLLBACK');
           throw txError;
         }
+        // #923 PR B2: the quarantine rows for those conversations, AFTER the
+        // commit. The table must not outlive its orbit — a row whose thread is
+        // gone hides nothing, but it would keep counting towards coverage and
+        // would survive as bookkeeping for an orbit this device has left. Its
+        // own statement, outside the transaction, so a failure here cannot roll
+        // the content purge back.
+        for (const localId of dissolved) {
+          clearQuarantine(localId);
+        }
       } else if (dissolved.length > 0 && __DEV__) {
         console.warn(
           '[loadConversations] purge skipped:',
@@ -440,10 +459,14 @@ export async function createOrbit(name: string): Promise<{ groupId: string }> {
     lastReadAt: now,
     createdAt: now,
     updatedAt: now,
-    // Explicit `null` rather than absent: the create/join response does not
-    // carry the orbit's retention window, and `null` is this field's "never
-    // expires", which the next group list replaces with the server's value.
-    contentRetentionDays: null,
+    // `contentRetentionDays` is deliberately OMITTED (#923 §0b): the create
+    // response does not carry the orbit's retention window, and an absent field
+    // reads as "not loaded", which keeps media. The old explicit `null` meant
+    // "never expires" — a value that licenses a destructive teardown — on a row
+    // nobody had read the retention of yet. The next group list writes the real
+    // value. Omission cannot clobber a known value here: this is a brand-new
+    // orbit, so no prior row exists, and `upsertConversation` replaces the row
+    // wholesale rather than spreading over it.
   });
   store.setActiveConversation(response.groupId);
 
@@ -943,9 +966,10 @@ export async function joinOrbit(
     lastReadAt: now,
     createdAt: now,
     updatedAt: now,
-    // See the create path: `null` until the next group list carries the
-    // orbit's real retention window.
-    contentRetentionDays: null,
+    // See the create path: `contentRetentionDays` is OMITTED (#923 §0b), so a
+    // just-joined orbit reads as "retention not loaded" (keep) rather than
+    // "never expires" (teardown) until the next group list carries the real
+    // window.
   });
   store.setActiveConversation(response.groupId);
 

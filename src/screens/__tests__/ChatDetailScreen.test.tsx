@@ -1707,7 +1707,12 @@ describe('ChatDetailScreen — load more (#923)', () => {
       };
       await render();
 
-      expect(mockEnsureThreadEntitiesCached).toHaveBeenCalledWith(['thread-0', 'trimmed-1']);
+      // The options argument is inert for DMs (nothing here is ever
+      // quarantined) and passed anyway, so this call site reads the same as
+      // ThreadsScreen's, where it is load-bearing.
+      expect(mockEnsureThreadEntitiesCached).toHaveBeenCalledWith(['thread-0', 'trimmed-1'], {
+        excludeQuarantined: true,
+      });
     });
 
     it('renders a result whose entity is in the map and skips one that is not', async () => {

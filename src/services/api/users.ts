@@ -83,9 +83,21 @@ export interface BlockedUsersResponse {
   blockedUserIds: string[];
 }
 
-export function getBlockedUsers(): Promise<BlockedUsersResponse> {
+/**
+ * The authenticated user's server-side blocked list.
+ *
+ * `retryOn429: false` is for `fetchServerBlockedIds` (#923): the prune reads
+ * this list once per pass purely as a VETO, and a failed read already means
+ * "prune nothing". Retrying would spend `generalLimiter` budget on a request
+ * whose failure is harmless. `syncBlockedUsers` passes nothing and keeps the
+ * default retry — its read decides whether a block is hydrated.
+ */
+export function getBlockedUsers(
+  options?: { retryOn429?: boolean },
+): Promise<BlockedUsersResponse> {
   return request<BlockedUsersResponse>({
     method: 'GET',
     path: '/api/users/blocked',
+    ...(options?.retryOn429 === false ? { retryOn429: false } : {}),
   });
 }

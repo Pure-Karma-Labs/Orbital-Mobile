@@ -17,6 +17,7 @@ import { queryOne, queryMany, execute } from '../queryHelpers';
 import { getDatabase } from '../connection';
 import { isDatabaseInitialized } from '../connection';
 import { SECONDS_CEILING, toMillis } from '../timestampUnits';
+import { getQuarantinedIdSet } from './threadQuarantineRepository';
 import type { Thread } from '../../types/store';
 
 // ============================================================
@@ -89,13 +90,35 @@ export function saveThread(thread: Thread): void {
     thread.title ?? null,
     thread.body ?? null,
     thread.authorUsername,
-    thread.contentType,
+    // THE THREE NOT NULL-WITH-DEFAULT COLUMNS ARE COALESCED AT THE BIND, to
+    // their own schema defaults (#1040 review advisory, measured on node:sqlite
+    // against migration 004's real column definitions).
+    //
+    // `INSERT OR REPLACE` resolved a NULL in a NOT NULL column by substituting
+    // that column's DEFAULT — so a server or WS payload missing one of these
+    // fields self-healed silently. The UPSERT ABORTS instead, on both the
+    // insert and the DO UPDATE half. That abort propagates out of
+    // `saveThreadBatch`'s `BEGIN IMMEDIATE` and the caller catches it per page,
+    // so ONE malformed thread cost the WHOLE page its local cache, invisibly.
+    //
+    // These are the schema's own defaults, restoring exactly what REPLACE did
+    // rather than inventing a new policy: `content_type` 'text',
+    // `reply_count` 0, `sync_status` 'synced'. `??`, never `||`: an empty-string
+    // `syncStatus` must stay '' and NOT become 'synced', because the prune path
+    // treats anything other than 'synced' as a shield (getThreadPruneFacts), and
+    // `||` would quietly un-shield it.
+    //
+    // `created_at`/`updated_at` are NOT NULL with NO default, so a NaN date
+    // still aborts — pre-existing, unchanged by #923, documented in
+    // ../timestampUnits.ts. `pinned` and `is_import` are booleans and cannot be
+    // null.
+    thread.contentType ?? 'text',
     thread.pinned ? 1 : 0,
-    thread.replyCount,
+    thread.replyCount ?? 0,
     thread.lastReplyAt != null ? Math.floor(thread.lastReplyAt) : null,
     Math.floor(thread.createdAt),
     Math.floor(thread.updatedAt),
-    thread.syncStatus,
+    thread.syncStatus ?? 'synced',
     thread.isImport ? 1 : 0,
     thread.importSource ?? null,
     thread.mediaCount != null ? Math.floor(thread.mediaCount) : null,
@@ -158,6 +181,15 @@ interface ThreadRow {
 /** The two values {@link Thread.importSource} may hold. Anything else is NULL. */
 const IMPORT_SOURCES: readonly string[] = ['facebook', 'instagram'];
 
+/**
+ * How many ids one `IN (…)` statement in this module binds.
+ *
+ * SQLite's compile-time `SQLITE_MAX_VARIABLE_NUMBER` is 999 on the older
+ * builds this app has shipped against; 200 keeps a wide margin and keeps each
+ * statement's string short enough to parse cheaply.
+ */
+const ID_CHUNK_SIZE = 200;
+
 function mapRowToThread(row: ThreadRow): Thread {
   // Validate on READ rather than with a CHECK constraint (see migration 010).
   // A pre-010 row has none of these columns at all, so every branch has to
@@ -194,30 +226,124 @@ function mapRowToThread(row: ThreadRow): Thread {
 }
 
 /**
- * Get all threads for a conversation.
+ * EVERY cached thread id in a conversation — ids only, no decrypt, no mapping
+ * (#923 PR B2).
  *
- * Rows may mix legacy epoch-seconds with ms (#844), so this SQL order is only
- * a hint — callers re-sort by the mapped ms value (threadsSlice.setThreads).
- * Do NOT add LIMIT/OFFSET or any WHERE on created_at here without normalising
- * the unit first.
+ * THE NO-LIMIT RULE LIVES HERE. This is the read a DECISION is taken on: the
+ * prune pass reconciles the local cache against what the server served, so a
+ * row it never saw is a row it never considered. Do NOT add a `LIMIT`, an
+ * `OFFSET` or any range `WHERE` to this statement. Two separate reasons:
+ *  - a bound would silently shrink what "cached" means, and the pass treats
+ *    "not served by the server" as evidence — bounding the local side makes
+ *    that comparison a comparison between two different sets;
+ *  - `created_at` is MIXED-UNIT (#844: rows written before it hold epoch
+ *    seconds, ~1000x smaller), so a range predicate on that column is not even
+ *    meaningful without a backfill migration first.
+ * The bounded read is {@link getRecentThreadsForConversation}, and it is a
+ * PAINT, not a decision — see its docstring for why a LIMIT is safe there and
+ * nowhere else.
  *
- * NO production caller since #923 moved hydration to the bounded read — KEEP
- * IT: the unbounded read is what a decision needs (pruning reconciles against
- * every cached row, #923 PR B), and this docstring is where the no-LIMIT rule
- * lives. Deleting it would leave only the bounded variant and invite the next
- * caller to bound a read that must not be bounded.
+ * EXCLUSION-FREE BY CONTRACT: this read must see quarantined (hidden) rows.
+ * The prune's own reads are the one place where a hidden row still has to be
+ * visible — it is exactly the row being reasoned about, and filtering it here
+ * would make a hidden thread invisible to the stage that would eventually
+ * either restore or delete it.
+ *
+ * Cost at 10k rows: one column, ~400 KB, no decrypt. Skipped entirely by the
+ * caller when the conversation has no cached rows.
  *
  * Returns empty array if database is not initialized.
  */
-export function getThreadsForConversation(conversationId: string): Thread[] {
+export function getThreadIdsForConversation(conversationId: string): string[] {
   if (!isDatabaseInitialized()) return [];
 
-  const rows = queryMany<ThreadRow>(
-    'SELECT * FROM orbital_threads WHERE conversation_id = ? ORDER BY created_at DESC',
+  const rows = queryMany<{ id: string }>(
+    'SELECT id FROM orbital_threads WHERE conversation_id = ?',
     [conversationId],
   );
 
-  return rows.map(mapRowToThread);
+  return rows.map((r) => r.id);
+}
+
+/**
+ * The four facts the prune conjunction needs about a thread (#923 PR B2).
+ *
+ * Hydrated LATE and for the survivors of the cheap set predicates only, so a
+ * healthy orbit's per-page cost is set membership and nothing else — normally
+ * this is called with an empty list and issues no statement at all.
+ */
+export interface ThreadPruneFacts {
+  id: string;
+  /**
+   * Epoch MS, normalised through `toMillis` in JS (#844): the column mixes
+   * legacy seconds with ms, and the range proof compares this value against a
+   * server-derived millisecond boundary. Comparing a raw seconds row against
+   * that boundary would make it look ~55 years old and clear every lower
+   * bound. A non-finite stored value maps to 0, which `isValidTimestamp`
+   * rejects — so a junk row fails the conjunction instead of passing it.
+   */
+  createdAt: number;
+  authorId: string;
+  /**
+   * The RAW `sync_status` column, deliberately NOT defaulted to `'synced'` the
+   * way `mapRowToThread` defaults it for display. On the decision path the
+   * fallback is the dangerous direction: an absent or junk value would read as
+   * "fully synced, safe to consider" when what it actually means is "unknown".
+   * The caller tests `=== 'synced'`, so anything else — including `undefined` —
+   * shields the thread.
+   *
+   * `| undefined` is in the type on purpose, and is not decoration: a row from
+   * a partial cache can come back without the column at all, and a caller that
+   * reached for `.startsWith(…)` or `.toLowerCase()` would throw INSIDE the
+   * prune pass. Compare it, never call methods on it.
+   */
+  syncStatus: string | undefined;
+}
+
+/**
+ * Read {@link ThreadPruneFacts} for a set of ids, in chunks of
+ * {@link ID_CHUNK_SIZE}.
+ *
+ * Ids are de-duplicated; unknown ids are simply absent from the result, which
+ * is never longer than `ids`. Order is NOT guaranteed — callers index by id.
+ *
+ * EXCLUSION-FREE BY CONTRACT, for the same reason as
+ * {@link getThreadIdsForConversation}: these are the prune's own reads.
+ *
+ * Returns empty array if database is not initialized.
+ */
+export function getThreadPruneFacts(ids: readonly string[]): ThreadPruneFacts[] {
+  if (!isDatabaseInitialized()) return [];
+
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+
+  const out: ThreadPruneFacts[] = [];
+  for (let i = 0; i < unique.length; i += ID_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = queryMany<{
+      id: string;
+      author_id: string;
+      created_at: number;
+      /** Absent on a partial row — see {@link ThreadPruneFacts.syncStatus}. */
+      sync_status: string | undefined;
+    }>(
+      `SELECT id, author_id, created_at, sync_status
+         FROM orbital_threads WHERE id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      out.push({
+        id: row.id,
+        createdAt: toMillis(row.created_at),
+        authorId: row.author_id,
+        syncStatus: row.sync_status,
+      });
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -262,7 +388,7 @@ const RECENT_THREADS_ACTIVITY_ORDER = `ORDER BY MAX(
  * units are normalised inside it.
  *
  * WHY A `LIMIT` IS SAFE HERE AND NOWHERE ELSE. The file-level rule (and the
- * one on {@link getThreadsForConversation}) forbids LIMIT/OFFSET/WHERE on
+ * one on {@link getThreadIdsForConversation}) forbids LIMIT/OFFSET/WHERE on
  * these columns because rows written before #844 hold epoch SECONDS, so the
  * raw SQL order is a hint rather than the mapped order. This read answers that
  * by normalising both columns in the ORDER BY, so its cut is taken on the same
@@ -276,6 +402,15 @@ const RECENT_THREADS_ACTIVITY_ORDER = `ORDER BY MAX(
  *
  * Any read that DECIDES something (pruning, reconciliation, export) must keep
  * using the unbounded one and bound itself on the mapped ms value.
+ *
+ * QUARANTINED ROWS ARE EXCLUDED (#923 PR B2). This is a list PAINT, and a
+ * thread the app has hidden must not reappear in the placeholder a moment
+ * before the server's own page replaces it. The filter is a JS membership test
+ * over the session Set — never a SQL subquery — so it costs nothing when
+ * nothing is quarantined (the normal case) and FAILS OPEN: an unreadable
+ * quarantine table hides nothing. It runs AFTER the `LIMIT`, so a hidden row
+ * costs one slot of the placeholder rather than changing what the statement
+ * means; the bounded read is replaced by the network page regardless.
  *
  * Returns empty array if database is not initialized.
  */
@@ -295,17 +430,11 @@ export function getRecentThreadsForConversation(
     [conversationId, SECONDS_CEILING, SECONDS_CEILING, SECONDS_CEILING, Math.floor(limit)],
   );
 
-  return rows.map(mapRowToThread);
-}
+  const hidden = getQuarantinedIdSet();
+  const visible = hidden.size === 0 ? rows : rows.filter((r) => !hidden.has(r.id));
 
-/**
- * How many ids one `getThreadsByIds` statement binds.
- *
- * SQLite's compile-time `SQLITE_MAX_VARIABLE_NUMBER` is 999 on the older
- * builds this app has shipped against; 200 keeps a wide margin and keeps each
- * statement's string short enough to parse cheaply.
- */
-const ID_CHUNK_SIZE = 200;
+  return visible.map(mapRowToThread);
+}
 
 /**
  * Read a set of threads by id, in chunks (#923).
@@ -318,6 +447,13 @@ const ID_CHUNK_SIZE = 200;
  * Ids are de-duplicated; unknown ids are simply absent from the result, which
  * is never longer than `ids`. Order is NOT guaranteed — callers index the
  * result by id.
+ *
+ * NOT FILTERED by the quarantine (#923 PR B2), deliberately. A shared batch
+ * read must not silently drop rows for every caller: the exclusion is an
+ * explicit opt-in at the call site that wants it (`ensureThreadEntitiesCached`),
+ * so that a caller which needs the row — an export, a direct open, a
+ * reconciliation — still gets it. Filtering here would have put the decision in
+ * the one place no caller can see it.
  */
 export function getThreadsByIds(ids: readonly string[]): Thread[] {
   if (!isDatabaseInitialized()) return [];
@@ -341,6 +477,13 @@ export function getThreadsByIds(ids: readonly string[]): Thread[] {
 
 /**
  * Get a single thread by ID.
+ *
+ * NOT FILTERED by the quarantine (#923 PR B2), deliberately: a direct open by
+ * id, a deep link or the #927 cold-open carry-forward must still find the row.
+ * A hidden thread that is actually opened resolves through the normal 200/404
+ * paths — a 200 restores it, a 404 is the proof the quarantine was waiting for.
+ * `threadService.safeDbGetThread` is this read, and it stays unexcluded.
+ *
  * Returns null if not found or database is not initialized.
  */
 export function getThread(id: string): Thread | null {
@@ -375,6 +518,78 @@ export function getConversationIdsWithThreads(): string[] {
 export function deleteThread(id: string): void {
   if (!isDatabaseInitialized()) return;
   execute('DELETE FROM orbital_threads WHERE id = ?', [id]);
+}
+
+/**
+ * Delete a SET of threads and every reply beneath them, in ONE transaction
+ * (#923 §4 — the local prune's only destructive DB write).
+ *
+ * REPLIES BEFORE THREADS, inside a single `BEGIN IMMEDIATE`. Both halves have
+ * to commit together: a reply whose thread row is gone is unreachable by every
+ * read path (they all start from a thread) and nothing local would ever reap
+ * it, while a thread whose replies are gone renders as an empty conversation
+ * the member cannot repair. Either residue is worse than the whole chunk
+ * failing, so the transaction is the unit and a throw ROLLS BACK and RETHROWS —
+ * the caller must be able to tell a chunk apart that was NOT deleted, because
+ * it is the store write for exactly those ids that it then has to skip.
+ *
+ * FTS is handled by the migration-011 triggers (`thread_fts_ad`/`reply_fts_ad`,
+ * keyed on the parent's rowid), so these two statements also clear the search
+ * index. That is what makes the delete affordable at all — under the pre-011
+ * UNINDEXED-column triggers this same work measured 42.9 s for 1k threads.
+ *
+ * Reply media is NOT touched here: resolving it needs `orbital_replies` rows
+ * that this call destroys, so the caller collects the media ids BEFORE calling
+ * and tears them down after (`mediaTeardown.teardownMediaIds`).
+ *
+ * The ids are sub-chunked at {@link ID_CHUNK_SIZE} inside the transaction, so
+ * the parameter bound holds whatever the caller passes; the caller's own
+ * chunking is about yielding to the UI and pairing media with rows, not about
+ * SQLite's limits.
+ *
+ * @returns the rows actually affected, for the telemetry counts (§6). Counts
+ *   only ever leave this app as numbers — never an id.
+ */
+export function deleteThreadsWithReplies(ids: readonly string[]): {
+  threads: number;
+  replies: number;
+} {
+  if (!isDatabaseInitialized()) return { threads: 0, replies: 0 };
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return { threads: 0, replies: 0 };
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += ID_CHUNK_SIZE) {
+    chunks.push(unique.slice(i, i + ID_CHUNK_SIZE));
+  }
+
+  let threads = 0;
+  let replies = 0;
+
+  const db = getDatabase();
+  db.executeSync('BEGIN IMMEDIATE');
+  try {
+    for (const chunk of chunks) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      replies += execute(
+        `DELETE FROM orbital_replies WHERE thread_id IN (${placeholders})`,
+        chunk,
+      ).rowsAffected;
+    }
+    for (const chunk of chunks) {
+      const placeholders = chunk.map(() => '?').join(', ');
+      threads += execute(
+        `DELETE FROM orbital_threads WHERE id IN (${placeholders})`,
+        chunk,
+      ).rowsAffected;
+    }
+    db.executeSync('COMMIT');
+  } catch (error) {
+    db.executeSync('ROLLBACK');
+    throw error;
+  }
+
+  return { threads, replies };
 }
 
 export function deleteThreadsForConversation(conversationId: string): void {

@@ -123,6 +123,9 @@ export function getQuarantinedIdSet(): ReadonlySet<string> {
     // somehow runs this build against a pre-012 DB) must not hide anything, and
     // must not pay a failing query per read either.
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] exclusion read failed — nothing hidden this session:',
         e instanceof Error ? e.message : e,
@@ -194,6 +197,9 @@ export function recordThreadCheck(args: {
     );
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] check bookkeeping failed:',
         e instanceof Error ? e.message : e,
@@ -252,6 +258,9 @@ export function quarantineThread(args: {
     );
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] quarantine write failed — nothing hidden:',
         e instanceof Error ? e.message : e,
@@ -320,6 +329,9 @@ export function unquarantineThreads(ids: readonly string[]): string[] {
     }
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] restore failed — rows stay hidden this session:',
         e instanceof Error ? e.message : e,
@@ -413,6 +425,9 @@ export function getQuarantineFactsForIds(
     }
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] candidate facts read failed — no cooldown, nothing due:',
         e instanceof Error ? e.message : e,
@@ -485,6 +500,9 @@ export function getDueForHardDelete(args: {
     return rows.map(mapRow);
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn(
         '[threadQuarantine] due read failed — nothing is due:',
         e instanceof Error ? e.message : e,
@@ -554,6 +572,9 @@ export function deleteQuarantineRows(ids: readonly string[]): void {
     }
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn('[threadQuarantine] row delete failed:', e instanceof Error ? e.message : e);
     }
   }
@@ -592,6 +613,9 @@ export function clearQuarantine(conversationId?: string): void {
     invalidateCache();
   } catch (e) {
     if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
       console.warn('[threadQuarantine] clear failed:', e instanceof Error ? e.message : e);
     }
     invalidateCache();

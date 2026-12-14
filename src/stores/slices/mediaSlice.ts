@@ -271,12 +271,20 @@ export const createMediaSlice: StateCreator<
   /**
    * One `set()` for many ids (#923). See {@link MediaActions.removeMediaBatch}.
    *
-   * "Nothing would change" is tested over BOTH the entity map and the two
-   * indexes, not just the map: the prune's id list comes from SQLite, and this
-   * slice is never persisted, so a perfectly normal batch contains ids this
-   * session never hydrated. One that only clears a dangling index entry is
-   * still a change; one that clears nothing must not bump the generation, or
-   * every pass would re-run File Library's `loadPage` for nothing.
+   * THE GENERATION IS BUMPED FOR EVERY NON-EMPTY BATCH, whether or not these
+   * maps changed. File Library does not page from this slice — it pages from
+   * SQLITE — and `teardownMediaIds` has already deleted those rows by the time
+   * it calls here. The maps, meanwhile, are not persisted, so a perfectly
+   * normal batch contains ids this session never hydrated and would change
+   * nothing in memory while the rows behind the grid on screen are gone. Tying
+   * the invalidation token to the in-memory diff meant exactly that case left a
+   * stale page showing media whose files no longer exist. The cost of the other
+   * direction is one SQLite page read per teardown.
+   *
+   * The map WRITES are still diffed, key by key: an unchanged map keeps its
+   * identity, so no grid or lightbox selector re-renders for an id it never
+   * held. Both indexes are checked, not just the entity map — one that only
+   * clears a dangling index entry is still a change.
    */
   removeMediaBatch: (ids) => {
     const { media, mediaIdsByThread, mediaIdsByReply, mediaPurgeGeneration } =
@@ -292,31 +300,29 @@ export const createMediaSlice: StateCreator<
       else updatedMedia[id] = item;
     }
 
-    let prunedIndex = false;
     const pruneIndex = (
       index: Record<string, string[]>,
     ): Record<string, string[]> => {
+      let changed = false;
       const next: Record<string, string[]> = {};
       for (const [parentId, mediaIds] of Object.entries(index)) {
         if (mediaIds.some((id) => doomed.has(id))) {
-          prunedIndex = true;
+          changed = true;
           next[parentId] = mediaIds.filter((id) => !doomed.has(id));
         } else {
           next[parentId] = mediaIds;
         }
       }
-      return next;
+      // Identity preserved when nothing was pruned: a fresh object of the same
+      // entries is a changed reference to every selector reading it.
+      return changed ? next : index;
     };
-    const updatedThreadIndex = pruneIndex(mediaIdsByThread);
-    const updatedReplyIndex = pruneIndex(mediaIdsByReply);
-
-    if (!removedEntity && !prunedIndex) return;
 
     set(
       {
-        media: updatedMedia,
-        mediaIdsByThread: updatedThreadIndex,
-        mediaIdsByReply: updatedReplyIndex,
+        media: removedEntity ? updatedMedia : media,
+        mediaIdsByThread: pruneIndex(mediaIdsByThread),
+        mediaIdsByReply: pruneIndex(mediaIdsByReply),
         mediaPurgeGeneration: mediaPurgeGeneration + 1,
       },
       false,

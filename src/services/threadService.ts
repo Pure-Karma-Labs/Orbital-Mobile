@@ -66,7 +66,7 @@ import { isThreadMounted } from './mountedThreadDetails';
 import { PRUNE_MODE } from '../config/pruneMode';
 import {
   getQuarantinedIdSet,
-  quarantineThread,
+  recordThreadCheck,
   unquarantineThreads,
 } from '../database/repositories/threadQuarantineRepository';
 import { deriveBlockedDmPeer } from '../utils/dmPeer';
@@ -2038,17 +2038,30 @@ async function executePrune(groupId: string, positiveControlId: string | null): 
 /**
  * The thread detail route answered 404: dismiss the row LOCALLY (#923 PR B2).
  *
- * By mode and gate, and never more than one of them:
- * - an ORBIT thread in `PRUNE_MODE === 'on'` is QUARANTINED — the quarantine
- *   row is written and, only if that write reached disk, the row is hidden with
- *   a narrow store purge. Nothing is deleted: the SQLite row, its replies, its
- *   FTS rows and every media file stay, and a later 200 or a served list page
- *   brings it straight back. The screen never hard-deletes; a quarantined id
- *   reaches `removeThreadsLocally` only through §7c, in a later session;
- * - an orbit thread in `dry-run` or `off`, and a DM (`'not-orbit'`) or an
- *   unresolved conversation (`'unknown'`) in EVERY mode, keeps today's
- *   store-only `removeThread`. A cold-start deep link resolves `'unknown'`, so
- *   that path must stay store-only;
+ * THIS PATH NEVER STARTS THE DELETE CLOCK. A screen 404 is an UNCONTROLLED
+ * observation: it is one request the member happened to make, with no positive
+ * control behind it, so it cannot tell "this row is gone" apart from "the
+ * detail route is answering 404 for everything right now". Writing
+ * `first_404_at_ms` here would have let one uncontrolled screen 404 plus one
+ * controlled engine 404 satisfy §7c's "a second explicit 404" — half the proof
+ * from a source that has none. So, in EVERY mode, this path writes a
+ * BOOKKEEPING row only ({@link recordThreadCheck}, which leaves
+ * `first_404_at_ms` NULL and never increments `confirmations`). Only the
+ * controlled pass in `threadPrune.ts`, behind its per-pass positive control,
+ * may quarantine.
+ *
+ * What it does, by gate, in every mode:
+ * - an ORBIT thread: the bookkeeping row (so the confirmation stage inherits
+ *   the cooldown and the coverage count) plus a NARROW store purge of the row
+ *   the member is looking at — entity, list entry and `activeThreadId` only.
+ *   Nothing is deleted and nothing is persistently hidden: the SQLite row, its
+ *   replies, its FTS rows, its read watermark and every media file stay, and
+ *   the next hydrate paints the row again unless the controlled pass has since
+ *   quarantined it. The screen never hard-deletes;
+ * - a DM (`'not-orbit'`) or an unresolved conversation (`'unknown'`): today's
+ *   store-only `removeThread`, which is the same narrow treatment without a
+ *   known conversation to filter. A cold-start deep link resolves `'unknown'`,
+ *   so that path must stay store-only;
  * - `forgetWalkIds` runs unconditionally on an orbit 404, in every mode: the
  *   dismissed id IS in the walk's keep-sets, and leaving it there would bump
  *   `reopenCount` and scroll the list to the top on the next refresh.
@@ -2068,17 +2081,18 @@ export function dismissMissingThreadLocally(threadId: string, error: unknown): b
   const conversationId = cached?.conversationId ?? null;
   const gate = conversationId === null ? 'unknown' : conversationGate(conversationId);
 
-  if (gate === 'orbit' && conversationId !== null && PRUNE_MODE === 'on') {
-    const persisted = quarantineThread({
+  if (gate === 'orbit' && conversationId !== null) {
+    // Bookkeeping only — see this function's header on why the clock is the
+    // controlled pass's to start. Best effort: a failed write costs the
+    // cooldown for one id, and the store hide below stands either way (it
+    // hides nothing the next hydrate cannot paint again).
+    recordThreadCheck({
       threadId,
       conversationId,
+      outcome: '404',
       nowMs: Date.now(),
     });
-    // Hide NOTHING whose proof never reached disk: the next launch would
-    // un-hide it with no record of why it had gone.
-    if (persisted) {
-      getStoreActions().purgeThreads(conversationId, [threadId], 'narrow');
-    }
+    getStoreActions().purgeThreads(conversationId, [threadId], 'narrow');
   } else {
     getStoreActions().removeThread(threadId);
   }

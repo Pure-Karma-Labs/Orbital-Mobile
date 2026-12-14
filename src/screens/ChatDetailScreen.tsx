@@ -229,10 +229,16 @@ export function ChatDetailScreen({
    * Search reaches every CACHED row, including rows whose entity a leave-trim
    * dropped from the store (#923). Entities only — never the list — so a
    * trimmed row does not reappear behind the search overlay.
+   *
+   * `excludeQuarantined` is a no-op here — DMs are never pruned, so nothing in
+   * this conversation is ever quarantined — and it is passed anyway so the two
+   * search-hydrate call sites read the same (#923 PR B2 fold). The one on
+   * ThreadsScreen needs it, and a reader comparing them should not have to work
+   * out which difference is deliberate.
    */
   useEffect(() => {
     if (!isSearching || resultThreadIds.length === 0) return;
-    ensureThreadEntitiesCached(resultThreadIds);
+    ensureThreadEntitiesCached(resultThreadIds, { excludeQuarantined: true });
   }, [isSearching, resultThreadIds]);
 
   /**

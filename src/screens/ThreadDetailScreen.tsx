@@ -704,13 +704,40 @@ export function ThreadDetailScreen({
   const dismissingRef = useRef<string | null>(null);
 
   /**
-   * Is the thread being rendered right now the one on its way out?
+   * A render for the ref above, whose VALUE nothing reads (#923 PR B2 fold).
    *
-   * Read during render from a ref on purpose: nothing about a dismissal needs
-   * a re-render of its own — the store write inside
-   * `dismissMissingThreadLocally` and the `setLoading(false)` in the caller's
-   * `finally` both produce one, and by then the ref is already set.
+   * The two directions are not symmetric. SETTING the latch needs no render of
+   * its own: the store write inside `dismissMissingThreadLocally` and the
+   * `setLoading(false)` in the caller's `finally` both produce one, and the ref
+   * is already set by the time either lands — which is exactly why the body
+   * reads the ref and not a state mirror, since a mirror would be a frame
+   * behind that store write and the list would flash. CLEARING it produces
+   * nothing: a reload's `setError(null)` fires before the load resolves, and on
+   * the way out `setLoading(false)` / `setRefreshing(false)` are both no-op
+   * writes of a value the screen already holds. So the clear schedules its own.
    */
+  const [, bumpDismissalRender] = useState(0);
+
+  /**
+   * The dismissal is over: this thread loaded (#923 PR B2 fold).
+   *
+   * A refused pop — a cold-start deep link, where this screen IS the stack —
+   * leaves the latch set on a screen that stays mounted, deliberately. What
+   * must not survive is the latch itself: the thread coming back (a key-heal
+   * reload, or a pull after a WebSocket re-upsert) is proof it exists, and left
+   * latched the body stayed blank for the life of the instance and the unmount
+   * kept skipping `markThreadViewed`.
+   *
+   * Takes the load's own target, not `threadId`: a load that resolves after a
+   * params-in-place switch must not clear the NEW thread's latch.
+   */
+  const clearDismissal = useCallback((target: string) => {
+    if (dismissingRef.current !== target) return;
+    dismissingRef.current = null;
+    bumpDismissalRender((n) => n + 1);
+  }, []);
+
+  /** Is the thread being rendered right now the one on its way out? */
   const isDismissing = dismissingRef.current === threadId;
 
   /**
@@ -724,8 +751,10 @@ export function ThreadDetailScreen({
    * WHAT gets dismissed, and how, is `dismissMissingThreadLocally`'s decision
    * alone (#923 PR B2): it tests `instanceof ThreadRowMissingError` itself, so
    * exactly one place in the app decides what a destructive 404 is, and it
-   * picks hide-vs-store-only by prune mode and orbit gate. This screen never
-   * touches the store for a 404 and never hard-deletes anything.
+   * picks its treatment by orbit gate — in EVERY prune mode an orbit 404
+   * records a bookkeeping row and hides the row in memory, and nothing here
+   * can start the delete clock. This screen never touches the store for a 404
+   * and never hard-deletes anything.
    *
    * SYNCHRONOUS, load-bearing: there is no `await` between the service's store
    * write and the pop, so the list behind this screen cannot paint the row
@@ -746,7 +775,10 @@ export function ThreadDetailScreen({
       if (!dismissMissingThreadLocally(target, e)) return false;
       // Set even when the pop below cannot happen: the row may be gone from
       // the store, and the body must not flash "Be the first to reply" at a
-      // thread that no longer exists.
+      // thread that no longer exists. A refused pop therefore leaves it SET on
+      // a screen that stays mounted — safe only because both callers end on
+      // `setError` and the error branch outranks the dismissing body, and
+      // because the next successful load of this thread clears it again.
       dismissingRef.current = target;
       const nav = navigationRef.current;
       if (!nav.canGoBack()) return false;
@@ -772,7 +804,10 @@ export function ThreadDetailScreen({
       // Gated on the thread as well as the mount, exactly like the catch below:
       // thread A's load resolving late must not clear the verdict thread B has
       // already recorded for itself.
-      if (mountedRef.current && currentThreadRef.current === target) clearKeyState();
+      if (mountedRef.current && currentThreadRef.current === target) {
+        clearKeyState();
+        clearDismissal(target);
+      }
       try {
         beginPaginationPass();
         const result = await loadReplies(
@@ -812,6 +847,7 @@ export function ThreadDetailScreen({
     clearKeyState,
     applyKeyLoadError,
     dismissMissingThread,
+    clearDismissal,
   ]);
 
   // Mount/unmount lifecycle
@@ -905,8 +941,12 @@ export function ThreadDetailScreen({
     try {
       const loadedThread = await loadThread(threadId);
       // The thread opened, so the key did: clear as soon as that is known,
-      // independently of how the replies page goes.
-      if (!isStale()) clearKeyState();
+      // independently of how the replies page goes. The dismissing latch goes
+      // with it, for the reason `clearDismissal` gives.
+      if (!isStale()) {
+        clearKeyState();
+        clearDismissal(target);
+      }
       try {
         // The candidate snapshot is taken BEFORE the fetch (a mid-flight
         // WebSocket reply must never become a deletion candidate), but the
@@ -943,7 +983,14 @@ export function ThreadDetailScreen({
       // A pull on a thread the server no longer has takes the same exit as
       // the first load (#923).
       if (dismissMissingThread(target, e)) return;
-      applyKeyLoadError(e);
+      // Identical to `fetchData`'s tail, and that is the point (#923 PR B2
+      // fold). A bare `applyKeyLoadError` answers false for a
+      // `ThreadRowMissingError` and sets NOTHING, so a refused pop — a
+      // cold-start deep link, where this screen is the whole stack — left
+      // `error` null and the body fell through to the neutral dismissing one:
+      // blank, no copy, no RefreshControl, and back does nothing. A refused
+      // pop must always land on visible copy.
+      if (!applyKeyLoadError(e)) setError('Could not load thread');
     } finally {
       if (mountedRef.current) setRefreshing(false);
     }
@@ -955,6 +1002,7 @@ export function ThreadDetailScreen({
     clearKeyState,
     applyKeyLoadError,
     dismissMissingThread,
+    clearDismissal,
   ]);
 
   // Pagination — load more replies

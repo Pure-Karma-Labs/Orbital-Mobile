@@ -736,7 +736,7 @@ describe('mediaSlice — removeMediaBatch (#923)', () => {
     expect(notifications).toBe(1);
   });
 
-  it('removeMediaBatch: no set() and no generation bump when nothing matches', () => {
+  it('removeMediaBatch: an EMPTY batch does not set() at all', () => {
     const store = seedBothIndexes();
     const before = store.getState();
     let notifications = 0;
@@ -744,7 +744,6 @@ describe('mediaSlice — removeMediaBatch (#923)', () => {
       notifications += 1;
     });
 
-    store.getState().removeMediaBatch(['media-never-hydrated']);
     store.getState().removeMediaBatch([]);
     unsubscribe();
 
@@ -752,6 +751,27 @@ describe('mediaSlice — removeMediaBatch (#923)', () => {
     expect(after).toBe(before);
     expect(after.mediaPurgeGeneration).toBe(before.mediaPurgeGeneration);
     expect(notifications).toBe(0);
+  });
+
+  it('removeMediaBatch: bumps the generation for ids this session never held', () => {
+    // THE CASE THE GENERATION EXISTS FOR. `teardownMediaIds` has already
+    // deleted these ROWS and unlinked their files; this slice is not
+    // persisted, so a cold session that never hydrated the entities changes
+    // nothing in memory — while a mounted File Library, which pages from
+    // SQLite, is still rendering them. Gating the token on the in-memory diff
+    // left that grid stale.
+    const store = seedBothIndexes();
+    const before = store.getState();
+
+    store.getState().removeMediaBatch(['media-never-hydrated']);
+
+    const after = store.getState();
+    expect(after.mediaPurgeGeneration).toBe(before.mediaPurgeGeneration + 1);
+    // And nothing it does not hold is disturbed: every map keeps its identity,
+    // so no grid or lightbox selector re-renders for an id it never had.
+    expect(after.media).toBe(before.media);
+    expect(after.mediaIdsByThread).toBe(before.mediaIdsByThread);
+    expect(after.mediaIdsByReply).toBe(before.mediaIdsByReply);
   });
 
   it('removeMediaBatch: a dangling index entry alone counts as a change', () => {

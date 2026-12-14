@@ -29,9 +29,10 @@
  * WHAT THIS MODULE DOES NOT DECIDE. It never computes candidates, never reads
  * the walk, never resolves the orbit gate and never touches `threadService`.
  * All of that arrives through {@link PruneRunContext}, whose `stillValid()` is
- * re-asked AFTER EVERY AWAIT — the pass is detached from paging (plan rev. 5),
- * so it can outlive the page that scheduled it and must be able to stop mid-way
- * without having written anything further.
+ * re-asked AFTER EVERY AWAIT and again before each writing stage — the pass is
+ * detached from paging (plan rev. 5), so it can outlive the page that
+ * scheduled it and must be able to stop mid-way. See that field's own doc for
+ * the one write that still lands after a `false`.
  *
  * TELEMETRY IS COUNTS ONLY (§6). No thread, media or conversation id ever
  * leaves this module in a breadcrumb or a message.
@@ -223,7 +224,7 @@ const EMPTY_REMOVAL: RemoveThreadsLocallyResult = Object.freeze({
  *  3. The chunk's media is torn down in the SAME chunk as its rows, and an
  *     abort is honoured only AFTER that teardown finishes — a half-torn chunk
  *     would leave decrypted frames on disk with no row to reap them.
- *  4. ONE accumulated `purgeThreads(..., 'full')` per pass, applied on an abort
+ *  4. ONE accumulated `purgeThreads(..., 'hard-delete')` per pass, applied on an abort
  *     too and covering only the chunks that actually committed. Rows then
  *     vanish in a single commit (under search as well) and the unthrottled MMKV
  *     persist runs once.
@@ -290,8 +291,14 @@ export async function removeThreadsLocally(
 
   // One store write per pass, including on an abort, covering only what
   // committed.
+  //
+  // `'hard-delete'`, the only treatment that also drops `threadLastViewedAt`:
+  // these rows and their replies are GONE from SQLite, so there is no thread
+  // left for a read watermark to be about. Every other purge — the trim, the
+  // quarantine hide, a 404 dismissal — keeps it, because it is persisted and
+  // reconstructible from nothing.
   if (removed.length > 0) {
-    useAppStore.getState().purgeThreads(conversationId, removed, 'full');
+    useAppStore.getState().purgeThreads(conversationId, removed, 'hard-delete');
   }
 
   return { removed, mediaIds, threads, replies };
@@ -346,12 +353,26 @@ export interface PruneRunContext {
   /** Whether the pass saw a validated `hasMore === false` (reported only). */
   complete: boolean;
   /**
-   * The caller's full re-check: userId, walk epoch, blocked generation,
-   * mounted-detail registry, the suspended flag and the orbit gate. Called
-   * after EVERY await; any `false` ends the pass with no further writes.
+   * The caller's full re-check: the pass is still armed and current (its walk
+   * epoch), the userId and blocked generation it was armed under still hold,
+   * the screen has not suspended it, and the conversation still gates as an
+   * orbit. It does NOT cover the mounted-detail registry — that is
+   * {@link PruneRunContext.isThreadOpen}'s job, and the two are asked
+   * separately because one is about the pass and the other is about one id.
+   *
+   * Called after EVERY await, and again before each of the two stages that
+   * write. A `false` stops the pass at the next check: no further request is
+   * issued and no further 404 is recorded, quarantined or acted on. ONE write
+   * still lands after a `false` — `removeThreadsLocally` applies its single
+   * accumulated `purgeThreads` for the chunks that already COMMITTED, because
+   * the store must keep showing exactly the rows the database still holds.
    */
   stillValid(): boolean;
-  /** P7: a thread currently shown on screen. Re-asked per chunk. */
+  /**
+   * P7: a thread currently shown on screen. Re-asked per chunk, and again for
+   * every id about to be hidden — the loop's own check can be minutes old by
+   * then.
+   */
   isThreadOpen(id: string): boolean;
   /**
    * The §2 P10 retention decision, re-evaluated at hard-delete time rather
@@ -692,6 +713,15 @@ async function confirmAndPrune(
 
   report.coverageDistinctIds = getQuarantineCheckedCount();
 
+  // RE-ASKED HERE, not inherited from the loop. The loop can leave by four
+  // doors — it ran out of ids, `stillValid()` went false, a `'stop'` verdict
+  // ended it, or a cap did — and only the first means "carry on". The two
+  // stages below are the ones that write, so the world is re-checked after the
+  // loop's last await before either of them runs: a pass whose orbit was
+  // dissolved, whose member changed or which the screen suspended mid-loop
+  // hides nothing and deletes nothing.
+  if (!ctx.stillValid()) return;
+
   // ============================================================
   // §7d — THE ONE MODE GATE, immediately before the first destructive
   // mutation. Everything above is the measured path; everything below is what
@@ -703,6 +733,12 @@ async function confirmAndPrune(
   // --- §7b: quarantine. Hide nothing whose proof did not reach disk. ---
   const hidden: string[] = [];
   for (const id of confirmedNow) {
+    // P7, re-asked at HIDE time: an id confirmed absent early in the loop can
+    // have been opened since (a deep link, a push tap, a stacked detail), and
+    // hiding a thread out from under the screen looking at it is the one
+    // visible harm a hide can do. It stays nominated and the next pass, with
+    // its own fresh 404, can hide it once it is closed.
+    if (ctx.isThreadOpen(id)) continue;
     if (quarantineThread({ threadId: id, conversationId: ctx.conversationId, nowMs: Date.now() })) {
       hidden.push(id);
     }

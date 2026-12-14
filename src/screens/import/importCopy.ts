@@ -511,11 +511,23 @@ export function describeAllowanceWarning(
  * Retention counts from the IMPORT date, not the original one: the backend
  * sweep keys on `threads.created_at`, and the original date lives separately.
  * Local time, worded "on or after", because the sweep is hourly.
+ *
+ * THREE-STATE, and silence is reserved for the one state that has earned it:
+ *  - a NUMBER — the dated warning above;
+ *  - `null` — the orbit keeps posts forever, so there is nothing to warn
+ *    about and the line is omitted;
+ *  - `undefined` — the orbit's setting has not loaded this session (#923 §0b
+ *    strips the rehydrated value, so this is the normal answer before
+ *    `loadConversations` resolves). A CAUTIOUS line, because the one thing we
+ *    may not do is let "unknown" render as silence: silence here reads as
+ *    "this orbit keeps your posts", which is a promise about the member's
+ *    content we cannot make from a value we never loaded.
  */
 export function describeRetentionLine(
-  contentRetentionDays: number | null,
+  contentRetentionDays: number | null | undefined,
   now: number = Date.now(),
 ): string | null {
+  if (contentRetentionDays === undefined) return RETENTION_UNKNOWN_LINE;
   if (contentRetentionDays === null) return null;
   const deleteAt = now + contentRetentionDays * 24 * 60 * 60 * 1000;
   return (
@@ -524,6 +536,16 @@ export function describeRetentionLine(
     `so these will be deleted on or after ${formatDateWithYear(deleteAt)}.`
   );
 }
+
+/**
+ * The `undefined` arm of {@link describeRetentionLine}: no date, no count, and
+ * no claim either way — just the fact that this orbit may be set to delete
+ * posts and that we could not read the setting.
+ */
+export const RETENTION_UNKNOWN_LINE =
+  "This orbit may be set to delete posts a set number of days after they're " +
+  "added, and Orbital couldn't check that setting just now. Imported posts " +
+  'count from the day you import them, not their original date.';
 
 export function describeSkipSummaryLine(skipped: number): string {
   return `${plural(skipped, 'post')} won't be imported`;
@@ -1094,7 +1116,9 @@ export function describeSummaryLines(
   }
 
   if (summary.created > 0) {
-    const retention = describeRetentionLine(preflight?.contentRetentionDays ?? null, now);
+    // No `?? null`: an absent preflight is "unknown", not "no retention" —
+    // see {@link describeRetentionLine}.
+    const retention = describeRetentionLine(preflight?.contentRetentionDays, now);
     if (retention !== null) lines.push(retention);
     lines.push(PHOTOS_REDOWNLOAD_NOTE);
   }

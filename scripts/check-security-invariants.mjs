@@ -7568,8 +7568,8 @@ for (const [repo, exportName] of [
 // 37. prune-mode-gate (#923 §7d)
 //
 // The local thread prune can destroy local content, so WHETHER it may is a
-// compile-time constant in git — never a value that can arrive at runtime.
-// Two arms hold that line.
+// compile-time constant in git — never a value that can arrive at runtime, and
+// the one gate that reads it stays where it is. Six arms hold that line.
 //
 //  (a) The two constants in `src/config/pruneMode.ts` must keep the shape
 //      `export const NAME: TYPE = __DEV__ ? <nullary call>() : <safe default>;`
@@ -7595,6 +7595,53 @@ for (const [repo, exportName] of [
 //      `.env.prune.local` the `on` smoke uses is unaffected, by construction:
 //      the tracked set is read from `.gitignore`'s own `!.env…` negations, so
 //      adding a tracked env file to the repo adds it to this check too.
+//
+//  (c) `src/services/threadPrune.ts` holds EXACTLY ONE `PRUNE_MODE !== 'on'`
+//      gate, inside `confirmAndPrune`, and it precedes every destructive call
+//      in that function (`quarantineThread`, `hardDelete`, `purgeThreads`).
+//      One gate is the design decision, not an accident: the measured path has
+//      to be the shipped path, so `dry-run` must execute every line above the
+//      gate and none below it. A SECOND gate would create a path whose
+//      measurement says nothing about the path that ships, and a gate that
+//      moved BELOW a write would make `dry-run` destructive. The window is
+//      anchored and declaration-counted (the 29.8.2 pattern), and all three
+//      destructive calls must be found in it — otherwise "the gate comes
+//      first" passes vacuously the moment one of them moves out.
+//
+//      `removeThreadsLocally` writes without a gate of its own ON PURPOSE: it
+//      is reached only through `hardDelete`, which is below the gate. That is
+//      why the position check is scoped to `confirmAndPrune` rather than to
+//      the file — a file-wide "gate before the first write" would be false on
+//      the shipped tree, which is the shape of check that gets deleted.
+//
+//  (d) IMPORTER ALLOWLISTS. `deleteThreadsWithReplies` (the one destructive DB
+//      write) and `quarantineThread` (the one function that starts the delete
+//      clock and counts a confirmation) may be NAMED, in code, only by their
+//      own repository and by `threadPrune.ts`. Name-based rather than
+//      import-shape-based so one rule covers all five evasions at once: a
+//      plain named import, an `as` alias, a re-export, a namespace member
+//      access, and a dynamic `require(…).quarantineThread` — every one of
+//      them has to write the symbol's own name somewhere.
+//
+//      The screen's 404 exit is the reason (c)'s twin exists: an uncontrolled
+//      404 may reach `recordThreadCheck`, which hides nothing and counts
+//      nothing, and may NEVER reach `quarantineThread` — one screen 404 plus
+//      one controlled engine 404 would otherwise satisfy §7c's "a second
+//      explicit 404".
+//
+//  (e) `threadPrune.ts` and `threadPrunePass.ts` never mention
+//      `threadService`, in any import form. The dependency runs one way —
+//      the service builds the context and calls the engine — and a back-edge
+//      would both cycle the module graph and let the engine resolve the orbit
+//      gate for itself, which is exactly the decision the service re-checks
+//      per await. Comment-stripped, because all three files document the rule
+//      in prose.
+//
+//  (f) `setPruneSessionStartedAtForTesting` is named nowhere in `src/` outside
+//      tests, except by its own `export function` line. It moves the session
+//      bound that §7c's "an earlier app session" clause reads, so a call from
+//      shipped code could make a quarantine written seconds ago look like last
+//      week's.
 //
 // NOT re-stated here: the ban on `INSERT OR REPLACE INTO orbital_(threads|
 // replies)` and on direct FTS writes outside `src/database/migrations/`.
@@ -7717,6 +7764,248 @@ for (const envFile of trackedEnvFiles) {
     lineOfIndex(text, hit.index),
     PRUNE_READER_RULE,
     `\`${hit[1]}\` in a TRACKED env file — react-native-config bakes env values at build time, so a committed prune key would hand every build made from this checkout (CI, TestFlight, Play, smoke) whatever it says. The \`on\` smoke uses an UNTRACKED .env.prune.local instead (${PRUNE_ISSUE})`,
+  );
+}
+
+// (c) One gate in the engine, and it comes before every destructive call in
+// the function that holds it.
+const PRUNE_GATE_RULE = 'prune-mode-single-gate';
+const PRUNE_ENGINE_FILE = join(SRC, 'services', 'threadPrune.ts');
+const PRUNE_PASS_FILE = join(SRC, 'services', 'threadPrunePass.ts');
+
+/**
+ * The calls `dry-run` must not reach. All three live in `confirmAndPrune`;
+ * `removeThreadsLocally`'s own writes are below `hardDelete`, which is below
+ * the gate (see the clause header on why this is scoped to one function).
+ */
+const PRUNE_DESTRUCTIVE_CALLS = [
+  ['quarantineThread(', 'the §7b quarantine write'],
+  ['hardDelete(', 'the §7c hard-delete stage'],
+  ['purgeThreads(', 'the store hide'],
+];
+
+const PRUNE_GATE_TOKEN = "if (PRUNE_MODE !== 'on') return;";
+
+let pruneEngineCode = null;
+try {
+  pruneEngineCode = stripJsComments(readFileSync(PRUNE_ENGINE_FILE, 'utf8'));
+} catch {
+  report(
+    PRUNE_ENGINE_FILE,
+    1,
+    PRUNE_GATE_RULE,
+    `file is missing — it owns the §7d gate and the only destructive writes the prune makes, so every arm below passes vacuously without it (${PRUNE_ISSUE})`,
+  );
+}
+
+if (pruneEngineCode !== null) {
+  // File-wide: exactly one `!== 'on'` gate. A second one is a second path, and
+  // only one of the two can be the path `dry-run` measured.
+  const pruneGates = (pruneEngineCode.match(/PRUNE_MODE\s*!==\s*'on'/g) ?? []).length;
+  if (pruneGates !== 1) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `${pruneGates} \`PRUNE_MODE !== 'on'\` gates — EXACTLY ONE is allowed. The whole measurement argument for shipping \`dry-run\` is that the measured path is the shipped path: every line above the gate runs in both modes and every line below it runs in neither. A second gate creates a path whose dry-run numbers describe something else (${PRUNE_ISSUE})`,
+    );
+  }
+
+  // Anchored window + declaration count (the 29.8.2 pattern): an unanchored
+  // match can be a nested decoy, and a second top-level declaration wins at
+  // runtime while this arm keeps reading the first.
+  const pruneFnDecls = (
+    pruneEngineCode.match(/\b(?:function|const|let|var)\s+confirmAndPrune\b/g) ?? []
+  ).length;
+  if (pruneFnDecls !== 1) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `${pruneFnDecls} declarations of \`confirmAndPrune\` — exactly one is allowed, because this arm and every caller must be reading the same function body (${PRUNE_ISSUE})`,
+    );
+  }
+
+  const pruneWindow = /^async function confirmAndPrune\([\s\S]*?\n\}/m.exec(pruneEngineCode);
+  if (pruneWindow === null) {
+    report(
+      PRUNE_ENGINE_FILE,
+      1,
+      PRUNE_GATE_RULE,
+      `no top-level \`async function confirmAndPrune(\` — it was renamed, removed or converted to an arrow const, and the gate-position arm below would pass vacuously (${PRUNE_ISSUE})`,
+    );
+  } else {
+    const body = pruneWindow[0];
+    const bodyLine = lineOfIndex(pruneEngineCode, pruneWindow.index);
+    // Whitespace-insensitive: Prettier's line breaking must not decide whether
+    // the rule holds. The TOKEN ORDER is what is pinned.
+    const flat = body.replace(/\s+/g, ' ');
+    const gateAt = flat.indexOf(PRUNE_GATE_TOKEN);
+
+    if (gateAt === -1) {
+      report(
+        PRUNE_ENGINE_FILE,
+        bodyLine,
+        PRUNE_GATE_RULE,
+        `\`confirmAndPrune\` no longer contains \`${PRUNE_GATE_TOKEN}\` — the gate moved out of the function that makes the destructive calls, so nothing stops \`dry-run\` from reaching them (${PRUNE_ISSUE})`,
+      );
+    }
+
+    // Any OTHER mode test in this function is a second gate by another
+    // spelling (`=== 'on'` guarding a destructive block reads the same way).
+    const bodyModeReads = (flat.match(/PRUNE_MODE/g) ?? []).length;
+    if (bodyModeReads !== 1) {
+      report(
+        PRUNE_ENGINE_FILE,
+        bodyLine,
+        PRUNE_GATE_RULE,
+        `${bodyModeReads} \`PRUNE_MODE\` reads inside \`confirmAndPrune\` — exactly one, the gate, is allowed. A second test (an \`=== 'on'\` block, say) is a second path through the stage, whatever it is spelled (${PRUNE_ISSUE})`,
+      );
+    }
+
+    for (const [call, label] of PRUNE_DESTRUCTIVE_CALLS) {
+      const callAt = flat.indexOf(call);
+      if (callAt === -1) {
+        // NON-VACUITY. "The gate comes first" is trivially true of a call that
+        // is not there; moving one out of this function is what has to be
+        // reported, not passed over.
+        report(
+          PRUNE_ENGINE_FILE,
+          bodyLine,
+          PRUNE_GATE_RULE,
+          `\`${call}\` (${label}) is no longer called in \`confirmAndPrune\` — it moved to a function this arm does not read, and the gate no longer stands in front of it (${PRUNE_ISSUE})`,
+        );
+        continue;
+      }
+      if (gateAt !== -1 && callAt < gateAt) {
+        report(
+          PRUNE_ENGINE_FILE,
+          bodyLine,
+          PRUNE_GATE_RULE,
+          `\`${call}\` (${label}) is called BEFORE \`${PRUNE_GATE_TOKEN}\` — that makes \`dry-run\` destructive, which is the one thing the shipped mode promises it is not (${PRUNE_ISSUE})`,
+        );
+      }
+    }
+  }
+}
+
+// (d) Importer allowlists for the two functions that can lose content.
+const PRUNE_IMPORTER_RULE = 'prune-destructive-importer';
+
+const PRUNE_ALLOWLISTED_SYMBOLS = [
+  [
+    'deleteThreadsWithReplies',
+    join(SRC, 'database', 'repositories', 'threadRepository.ts'),
+    'the ONE destructive DB write (one `BEGIN IMMEDIATE`, replies before threads, ROLLBACK and rethrow)',
+  ],
+  [
+    'quarantineThread',
+    join(SRC, 'database', 'repositories', 'threadQuarantineRepository.ts'),
+    "the ONE function that writes `first_404_at_ms` and increments `confirmations` — i.e. that starts the delete clock and feeds §7c's \"a second explicit 404\"",
+  ],
+];
+
+for (const [symbol, owner, what] of PRUNE_ALLOWLISTED_SYMBOLS) {
+  const symbolRe = new RegExp(`\\b${symbol}\\b`, 'g');
+  let seenInOwner = false;
+
+  for (const file of allFiles) {
+    const rel = relative('.', file);
+    if (isFtsTestFile(rel)) continue;
+
+    // Comment-stripped: this clause, the repository and the engine all name
+    // both symbols in prose, and a docstring reference is not a call.
+    const text = stripJsComments(readFileSync(file, 'utf8'));
+    symbolRe.lastIndex = 0;
+    const hit = symbolRe.exec(text);
+    if (hit === null) continue;
+
+    if (file === owner) {
+      seenInOwner = true;
+      continue;
+    }
+    if (file === PRUNE_ENGINE_FILE) continue;
+
+    report(
+      file,
+      lineOfIndex(text, hit.index),
+      PRUNE_IMPORTER_RULE,
+      `\`${symbol}\` is named outside ${relative('.', owner)} and src/services/threadPrune.ts — it is ${what}, and the engine is the only caller that reaches it behind a positive control, the session bound and the age window. Matched by NAME, so an \`as\` alias, a re-export, a namespace member access and a \`require(…).${symbol}\` all land here (${PRUNE_ISSUE})`,
+    );
+  }
+
+  if (!seenInOwner) {
+    report(
+      owner,
+      1,
+      PRUNE_IMPORTER_RULE,
+      `\`${symbol}\` is not declared in ${relative('.', owner)} any more — it was renamed or moved, and this allowlist now guards a name nothing uses (${PRUNE_ISSUE})`,
+    );
+  }
+}
+
+// (e) The engine never depends on the service. One direction only.
+const PRUNE_LAYERING_RULE = 'prune-engine-no-service-import';
+
+for (const file of [PRUNE_ENGINE_FILE, PRUNE_PASS_FILE]) {
+  let text;
+  try {
+    text = stripJsComments(readFileSync(file, 'utf8'));
+  } catch {
+    report(
+      file,
+      1,
+      PRUNE_LAYERING_RULE,
+      `file is missing — the prune's layering cannot be checked without it (${PRUNE_ISSUE})`,
+    );
+    continue;
+  }
+  const hit = /\bthreadService\b/.exec(text);
+  if (hit === null) continue;
+  report(
+    file,
+    lineOfIndex(text, hit.index),
+    PRUNE_LAYERING_RULE,
+    `\`threadService\` is named in code here — the dependency runs ONE way: the service builds the \`PruneRunContext\` and calls the engine. A back-edge cycles the module graph and lets the engine resolve the orbit gate, the walk epoch and the suspended flag for itself, which are exactly the facts the service re-checks after every await. Matched by name, so \`import … from './threadService'\`, a dynamic \`require\` and \`import('../services/threadService')\` all land here (${PRUNE_ISSUE})`,
+  );
+}
+
+// (f) The session-bound test seam is never reachable from shipped code.
+const PRUNE_SEAM_RULE = 'prune-test-seam-unused';
+const PRUNE_SEAM = 'setPruneSessionStartedAtForTesting';
+const PRUNE_SEAM_DECL_RE = new RegExp(`export function ${PRUNE_SEAM}\\(`);
+
+let pruneSeamDeclared = false;
+for (const file of allFiles) {
+  const rel = relative('.', file);
+  if (isFtsTestFile(rel)) continue;
+
+  const text = stripJsComments(readFileSync(file, 'utf8'));
+  // The declaration itself is the one allowed occurrence, and only in the
+  // engine. Everything else — an import, an alias, a call — is reported.
+  const withoutDecl = text.replace(PRUNE_SEAM_DECL_RE, (match) => {
+    if (file === PRUNE_ENGINE_FILE) {
+      pruneSeamDeclared = true;
+      return ' '.repeat(match.length);
+    }
+    return match;
+  });
+  const hit = new RegExp(`\\b${PRUNE_SEAM}\\b`).exec(withoutDecl);
+  if (hit === null) continue;
+  report(
+    file,
+    lineOfIndex(withoutDecl, hit.index),
+    PRUNE_SEAM_RULE,
+    `\`${PRUNE_SEAM}\` is named in non-test source — it moves the session bound that §7c's "the first 404 came from an EARLIER app session" clause reads, so shipped code calling it could make a quarantine written seconds ago look like last week's. Tests and \`testUtils/\` only (${PRUNE_ISSUE})`,
+  );
+}
+
+if (!pruneSeamDeclared) {
+  report(
+    PRUNE_ENGINE_FILE,
+    1,
+    PRUNE_SEAM_RULE,
+    `no \`export function ${PRUNE_SEAM}(\` in ${relative('.', PRUNE_ENGINE_FILE)} — the seam was renamed or removed, and this arm now guards a name nothing uses (the gate suites pin the session bound through it) (${PRUNE_ISSUE})`,
   );
 }
 

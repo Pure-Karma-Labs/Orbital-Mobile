@@ -393,16 +393,27 @@ export interface ThreadRecencyWriteOptions {
 /**
  * How much of a thread's in-memory state a purge destroys (#923).
  *
+ * Three levels, because `threadLastViewedAt` is not like the rest of the
+ * state: it is the only PERSISTED, non-reconstructible thing keyed by thread
+ * id. Replies and the reply index come back from the server or SQLite; a read
+ * watermark exists nowhere else, so dropping it for a row that is merely out
+ * of memory gives a thread the member has already read its unread dot back.
+ *
  * - `'narrow'` — the entity, its id in the conversation's list, and
  *   `activeThreadId` if it matches. Everything re-fetchable or re-derivable
  *   STAYS: replies, the reply index and the per-thread read watermark. This is
  *   what a 404 dismissal and a quarantine (hide) use, so restoring the row is
  *   free and a DM 404 does not resurrect an unread badge.
- * - `'full'` — the narrow set plus the thread's `replies`, `replyIdsByThread`
- *   and `threadLastViewedAt` entries. For a row that is GONE: a hard local
- *   delete, or a trim whose replies would otherwise leak forever.
+ * - `'full'` — the narrow set plus the thread's `replies` and
+ *   `replyIdsByThread`. For a row that is out of memory but not gone: the
+ *   trim, whose replies would otherwise leak for the life of the session.
+ *   KEEPS the watermark.
+ * - `'hard-delete'` — the full set plus `threadLastViewedAt`. Only for a row
+ *   whose SQLite row and replies have actually been destroyed (§7c), where
+ *   there is no thread left for a watermark to be about. (`localWipe` and key
+ *   recovery clear the map wholesale and do not come through here.)
  */
-export type ThreadPurgeTreatment = 'full' | 'narrow';
+export type ThreadPurgeTreatment = 'full' | 'narrow' | 'hard-delete';
 
 export interface ThreadsActions {
   setThreads: (
@@ -667,8 +678,10 @@ export interface MediaActions {
    *
    * In-session only — SQLite and the files are the teardown's own business and
    * are already gone by the time this runs (row -> file -> store). Bumps
-   * {@link MediaState.mediaPurgeGeneration} when it removes anything, and does
-   * not `set()` at all when it removes nothing.
+   * {@link MediaState.mediaPurgeGeneration} for EVERY non-empty batch, even
+   * one that changes nothing in memory: the rows it is about are already
+   * deleted, and File Library pages from SQLite, not from this slice. An EMPTY
+   * batch does not `set()` at all.
    */
   removeMediaBatch: (ids: ReadonlySet<string> | readonly string[]) => void;
   /**

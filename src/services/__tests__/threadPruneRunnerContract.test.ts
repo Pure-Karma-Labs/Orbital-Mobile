@@ -55,6 +55,7 @@ jest.mock('../../database/repositories/mediaRepository', () => ({
 jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
   getQuarantinedIdSet: jest.fn(() => new Set<string>()),
   quarantineThread: jest.fn(() => true),
+  recordThreadCheck: jest.fn(),
   unquarantineThreads: jest.fn(() => [] as string[]),
   clearQuarantine: jest.fn(),
 }));

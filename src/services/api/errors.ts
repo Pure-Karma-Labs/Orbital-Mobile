@@ -294,8 +294,10 @@ export class NotFoundError extends ApiError {
  * destructive or hiding consumer tests `e instanceof ThreadRowMissingError` —
  * never the base class, which would also catch the other two legs.
  *
- * Throwing it is a later brief's job; the class ships first so the consumers
- * and their tests can be written against one name.
+ * THE ONE THROWER is `threadService.loadThread`, in a `try` around the
+ * `getThread` call alone. The group-key leg and the replies leg of the same
+ * function deliberately keep their bare {@link NotFoundError}; widening that
+ * `try` by one line is all it would take to make a live thread dismissible.
  */
 export class ThreadRowMissingError extends NotFoundError {
   constructor(serverMessage?: string) {

@@ -320,7 +320,7 @@ describe('§7d — the mode gate', () => {
       // `due` had its proof from an earlier session and 404'd again here.
       expect(report.deletedIds).toEqual(['due']);
       expect(mockDeleteThreadsWithReplies).toHaveBeenCalledWith(['due']);
-      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['due'], 'full');
+      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['due'], 'hard-delete');
       expect(mockTeardownMediaIds).toHaveBeenCalledWith(['m1']);
     });
 

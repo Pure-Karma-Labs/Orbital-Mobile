@@ -150,8 +150,11 @@ export function resetQuarantineCacheForTesting(): void {
 /**
  * Record that an id was CHECKED, without hiding it (a bookkeeping row).
  *
- * This is the only write the shipped `dry-run` mode makes to this table. It
- * never touches `first_404_at_ms` or `confirmations`, so:
+ * This is the only write the shipped `dry-run` mode makes to this table, and
+ * the only write the SCREEN's 404 dismissal makes in any mode: an uncontrolled
+ * 404 (one request the member happened to make, with no positive control
+ * behind it) may record that it happened and nothing more. It never touches
+ * `first_404_at_ms` or `confirmations`, so:
  *  - a fresh row hides nothing (`first_404_at_ms` stays NULL), and
  *  - recording a check against an ALREADY hidden row neither un-hides it nor
  *    counts as a confirmation. Un-hiding has exactly one entry point,
@@ -201,6 +204,11 @@ export function recordThreadCheck(args: {
 
 /**
  * Quarantine a thread on a confirmed 404, or confirm an existing quarantine.
+ *
+ * ONE IMPORTER, `services/threadPrune.ts` — the controlled pass, behind its
+ * per-pass positive control. This is the function that starts the delete clock
+ * and feeds the "second explicit 404" counter, so an uncontrolled 404 (the
+ * screen's dismissal) reaches {@link recordThreadCheck} instead.
  *
  * `first_404_at_ms` is written ONCE — `COALESCE` keeps the first value, because
  * the 24 h age gate measures from the FIRST 404 and a later confirmation must

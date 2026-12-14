@@ -884,6 +884,35 @@ describe('store and the #928 boundary', () => {
     expect(state.preflight).toBe(result.kind === 'preflight' ? result.preflight : null);
   });
 
+  it.each([
+    ['a number', { contentRetentionDays: 90 }, 90],
+    ['an explicit null', { contentRetentionDays: null }, null],
+    // THE NORMAL PRE-LOAD CASE, not an edge one: #923 §0b deletes
+    // `contentRetentionDays` from every rehydrated conversation row, so the
+    // orbit's setting is unknown until `loadConversations` resolves. A
+    // collapsing `?? null` made that read as "this orbit keeps posts forever"
+    // and the preflight dropped its deletion warning.
+    ['an unloaded orbit', {}, undefined],
+    ['no conversation row at all', null, undefined],
+  ])('carries retention onto the preflight as three state: %s', async (_label, row, expected) => {
+    mockStoreState = {
+      ...mockStoreState,
+      conversations: row === null ? {} : { [ORBIT]: row },
+    };
+    parseEmitting(3);
+
+    const result = await pickAndStartParse({
+      conversationId: ORBIT,
+      chooseSource: jest.fn(),
+    });
+
+    expect(result.kind).toBe('preflight');
+    const { preflight } = importStore.getState();
+    expect(preflight?.contentRetentionDays).toBe(expected);
+    // `undefined` is a DISTINCT answer from `null`, not a synonym for it.
+    expect('contentRetentionDays' in (preflight ?? {})).toBe(true);
+  });
+
   it('rebuilds the preflight for a ready job at launch, without re-parsing', async () => {
     seedJob({ status: 'ready', items: 4, skips: ['held_video'] });
 

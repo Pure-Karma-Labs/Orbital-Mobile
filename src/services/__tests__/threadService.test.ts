@@ -31,6 +31,7 @@ jest.mock('../../database/repositories/replyRepository', () => ({
 jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
   getQuarantinedIdSet: jest.fn(() => new Set<string>()),
   quarantineThread: jest.fn(() => true),
+  recordThreadCheck: jest.fn(),
   unquarantineThreads: jest.fn(() => [] as string[]),
   clearQuarantine: jest.fn(),
 }));
@@ -4335,13 +4336,17 @@ describe('#923 PR B2 when a pass may run', () => {
 // ---------------------------------------------------------------------------
 // #923 PR B2 — `dismissMissingThreadLocally`, by MODE and by GATE
 //
-// The screen's 404 exit is the one seam a member can reach in one tap, so what
-// it may do is pinned per mode and per gate, and never more than one of them:
+// The screen's 404 exit is the one seam a member can reach in one tap, and it
+// is UNCONTROLLED: no positive control stands behind it. So in every mode it
+// may record that a check happened and hide the row in memory, and it may
+// never start the delete clock:
 //
-//  - an ORBIT thread in `on` is QUARANTINED (a reversible hide) and nothing is
-//    deleted — this function cannot delete at all;
-//  - an orbit thread in `dry-run` or `off`, and a DM or an unresolved
-//    conversation in EVERY mode, keep today's store-only `removeThread`;
+//  - an ORBIT thread, in EVERY mode: a BOOKKEEPING row (`recordThreadCheck`,
+//    which leaves `first_404_at_ms` NULL and does not count a confirmation)
+//    plus a narrow store purge. `quarantineThread` is never called from here —
+//    one uncontrolled 404 plus one controlled one would otherwise satisfy §7c;
+//  - a DM or an unresolved conversation, in EVERY mode: today's store-only
+//    `removeThread`;
 //  - `forgetWalkIds` runs on an orbit 404 in every mode, so the dismissed id
 //    does not sit in the walk's keep-set bumping `reopenCount`.
 //
@@ -4403,10 +4408,7 @@ function missingThread(): Thread {
 describe.each(['on', 'dry-run', 'off'] as const)(
   "#923 PR B2 dismissMissingThreadLocally — PRUNE_MODE '%s'",
   (mode) => {
-    /** Only `on` may hide; every other mode keeps the pre-#923 store removal. */
-    const hides = mode === 'on';
-
-    it('an orbit 404 quarantines in `on` and stays store-only otherwise', async () => {
+    it('an orbit 404 records a check and hides narrowly, in every mode', async () => {
       await inPruneMode(mode, (h) => {
         h.setState({
           threads: { 'thread-404': missingThread() },
@@ -4419,24 +4421,38 @@ describe.each(['on', 'dry-run', 'off'] as const)(
         );
 
         expect(handled).toBe(true);
-        if (hides) {
-          // The quarantine row is the ONLY write, and the hide is a narrow
-          // purge: the SQLite row, its replies, its FTS rows and every media
-          // file stay exactly where they are. Nothing in this function can
-          // reach a delete — a quarantined id is destroyed only through §7c, in
-          // a later session.
-          expect(h.quarantine.quarantineThread).toHaveBeenCalledWith({
-            threadId: 'thread-404',
-            conversationId: 'group-1',
-            nowMs: expect.any(Number),
-          });
-          expect(mockPurgeThreads).toHaveBeenCalledWith('group-1', ['thread-404'], 'narrow');
-          expect(mockRemoveThread).not.toHaveBeenCalled();
-        } else {
-          expect(mockRemoveThread).toHaveBeenCalledWith('thread-404');
-          expect(h.quarantine.quarantineThread).not.toHaveBeenCalled();
-          expect(mockPurgeThreads).not.toHaveBeenCalled();
-        }
+        // A BOOKKEEPING row, which hides nothing on disk and counts no
+        // confirmation, plus a narrow store purge: the SQLite row, its
+        // replies, its FTS rows, its watermark and every media file stay
+        // exactly where they are. Nothing in this function can reach a delete.
+        expect(h.quarantine.recordThreadCheck).toHaveBeenCalledWith({
+          threadId: 'thread-404',
+          conversationId: 'group-1',
+          outcome: '404',
+          nowMs: expect.any(Number),
+        });
+        expect(mockPurgeThreads).toHaveBeenCalledWith('group-1', ['thread-404'], 'narrow');
+        expect(mockRemoveThread).not.toHaveBeenCalled();
+      });
+    });
+
+    it('an orbit 404 NEVER starts the delete clock, in every mode', async () => {
+      await inPruneMode(mode, (h) => {
+        h.setState({
+          threads: { 'thread-404': missingThread() },
+          conversations: { 'group-1': orbitConversation() },
+        });
+
+        h.service.dismissMissingThreadLocally(
+          'thread-404',
+          new h.errors.ThreadRowMissingError('gone'),
+        );
+
+        // THE CLAUSE. `quarantineThread` writes `first_404_at_ms` and
+        // increments `confirmations`; reaching it from an uncontrolled screen
+        // 404 would let one tap plus one controlled engine 404 satisfy §7c's
+        // "a second explicit 404".
+        expect(h.quarantine.quarantineThread).not.toHaveBeenCalled();
       });
     });
 
@@ -4463,6 +4479,8 @@ describe.each(['on', 'dry-run', 'off'] as const)(
 
         expect(mockRemoveThread).toHaveBeenCalledWith('thread-404');
         expect(h.quarantine.quarantineThread).not.toHaveBeenCalled();
+        // A DM is never pruned, so there is no bookkeeping to keep about it.
+        expect(h.quarantine.recordThreadCheck).not.toHaveBeenCalled();
         expect(mockPurgeThreads).not.toHaveBeenCalled();
         // `forgetWalkIds` is for an ORBIT 404 only.
         expect(h.walk.peekWalk('group-1')?.headIds).toEqual(['keep-1', 'thread-404']);
@@ -4485,6 +4503,9 @@ describe.each(['on', 'dry-run', 'off'] as const)(
 
         expect(mockRemoveThread).toHaveBeenCalledWith('thread-404');
         expect(h.quarantine.quarantineThread).not.toHaveBeenCalled();
+        // Nothing is recorded either: the row would be scoped to a
+        // conversation this path cannot name as an orbit.
+        expect(h.quarantine.recordThreadCheck).not.toHaveBeenCalled();
         expect(mockPurgeThreads).not.toHaveBeenCalled();
       });
     });
@@ -4505,6 +4526,7 @@ describe.each(['on', 'dry-run', 'off'] as const)(
 
         expect(handled).toBe(false);
         expect(h.quarantine.quarantineThread).not.toHaveBeenCalled();
+        expect(h.quarantine.recordThreadCheck).not.toHaveBeenCalled();
         expect(mockPurgeThreads).not.toHaveBeenCalled();
         expect(mockRemoveThread).not.toHaveBeenCalled();
       });
@@ -4541,28 +4563,9 @@ describe.each(['on', 'dry-run', 'off'] as const)(
   },
 );
 
-describe('#923 PR B2 the hide needs its proof on disk', () => {
-  it('hides nothing when the quarantine write did not persist', async () => {
-    await inPruneMode('on', (h) => {
-      h.setState({
-        threads: { 'thread-404': missingThread() },
-        conversations: { 'group-1': orbitConversation() },
-      });
-      h.quarantine.quarantineThread.mockReturnValue(false);
-
-      expect(
-        h.service.dismissMissingThreadLocally(
-          'thread-404',
-          new h.errors.ThreadRowMissingError(),
-        ),
-      ).toBe(true);
-
-      // The next launch would un-hide it with no record of why it had gone.
-      expect(mockPurgeThreads).not.toHaveBeenCalled();
-      expect(mockRemoveThread).not.toHaveBeenCalled();
-    });
-  });
-});
+// The engine's "hide nothing whose proof never reached disk" rule is pinned
+// where that hide lives, in `threadQuarantine.test.ts` (S2). The screen path
+// no longer writes a proof at all, so it has no such rule to pin.
 
 describe("#923 PR B2 loadThread's 404 is the thread row's alone", () => {
   it('converts a 404 from the thread call into the dismissible subclass', async () => {

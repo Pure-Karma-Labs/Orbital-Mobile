@@ -4376,6 +4376,64 @@ describe('ThreadDetailScreen — NotFound (#923)', () => {
     expect(mockNavigation.goBack).toHaveBeenCalled();
   });
 
+  it('a refresh 404 with nothing to pop back to shows the copy, not the blank body', async () => {
+    // The refresh leg of the case two above, and the one the first cut got
+    // wrong: its catch called a BARE `applyKeyLoadError`, which answers false
+    // for a `ThreadRowMissingError` and sets nothing at all. With the pop
+    // refused — a cold-start deep link, where this screen is the whole stack —
+    // `error` stayed null and the body fell through to the neutral dismissing
+    // one: blank, no copy, no RefreshControl, and a back button that does
+    // nothing. Reachable in dry-run, where the entity survives the dismissal.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockLoadThread.mockResolvedValue(fakeThread);
+    const renderer = await renderScreen();
+    expect(dismissingBodies(renderer)).toHaveLength(0);
+
+    mockNavigation.canGoBack.mockReturnValue(false);
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+    await pullToRefresh(renderer);
+
+    expect(mockDismissMissingThreadLocally).toHaveBeenCalled();
+    expect(mockNavigation.goBack).not.toHaveBeenCalled();
+    expect(texts(renderer)).toContain('Could not load thread');
+    expect(dismissingBodies(renderer)).toHaveLength(0);
+  });
+
+  it('a later successful load clears a dismissal that could not pop', async () => {
+    // A refused pop leaves this screen mounted with the latch set, on purpose.
+    // What must not survive is the latch itself: the thread coming BACK — a
+    // key-heal reload here, a pull after a WebSocket re-upsert in the wild — is
+    // proof it exists, and until this fold the body stayed blank for the life
+    // of the instance and the unmount kept skipping `markThreadViewed`.
+    seedStore({ threads: { 'thread-1': fakeThread } });
+    mockNavigation.canGoBack.mockReturnValue(false);
+    mockLoadThread.mockRejectedValueOnce(new ThreadRowMissingError());
+
+    const renderer = await renderScreen();
+    expect(mockNavigation.goBack).not.toHaveBeenCalled();
+    expect(texts(renderer)).toContain('Could not load thread');
+
+    // The heal lands and the thread loads. `updateScreen` with no extra params
+    // is a re-render in place — what any store write does to this screen.
+    mockLoadThread.mockResolvedValue(fakeThread);
+    mockKeyGenerations = { 'group-1': 1 };
+    await updateScreen(renderer, {});
+
+    expect(mockLoadThread).toHaveBeenCalledTimes(2);
+    expect(dismissingBodies(renderer)).toHaveLength(0);
+    expect(texts(renderer)).not.toContain('Could not load thread');
+    expect(texts(renderer)).toContain('Be the first to reply');
+
+    // ...and the unmount writes `threadLastViewedAt` again: the thread it would
+    // key on is real.
+    const beforeUnmount = mockMarkThreadViewed.mock.calls.length;
+    await act(async () => {
+      renderer.unmount();
+    });
+    currentRenderer = null; // already unmounted — keep afterEach from double-unmounting
+    expect(mockMarkThreadViewed.mock.calls.length).toBe(beforeUnmount + 1);
+  });
+
   // -------------------------------------------------------------------------
   // The dismissing ref: no flash on the way out (#923 PR B2)
   // -------------------------------------------------------------------------

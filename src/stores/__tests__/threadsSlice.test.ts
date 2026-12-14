@@ -912,7 +912,9 @@ describe('threadsSlice — purgeThreads (#923)', () => {
       notifications += 1;
     });
 
-    store.getState().purgeThreads('conv-1', ['thread-1', 'thread-2'], 'full');
+    // `'hard-delete'` is the widest treatment, so this is the case that pins
+    // the whole manifest — including the watermark, which only it may drop.
+    store.getState().purgeThreads('conv-1', ['thread-1', 'thread-2'], 'hard-delete');
     unsubscribe();
 
     const state = store.getState();
@@ -951,9 +953,10 @@ describe('threadsSlice — purgeThreads (#923)', () => {
 
     store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'full');
     store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'narrow');
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'hard-delete');
     // An empty id set is a no-op too, whatever the treatment.
     store.getState().purgeThreads('conv-1', [], 'full');
-    store.getState().purgeThreads('conv-1', new Set<string>(), 'full');
+    store.getState().purgeThreads('conv-1', new Set<string>(), 'hard-delete');
     unsubscribe();
 
     expect(store.getState()).toBe(before);
@@ -991,6 +994,26 @@ describe('threadsSlice — purgeThreads (#923)', () => {
     expect(state.threadLastViewedAt['thread-1']).toBeDefined();
   });
 
+  it('the FULL treatment drops replies but keeps threadLastViewedAt', () => {
+    // `'full'` means "this row is out of memory", not "this row is gone". The
+    // replies come back from the server or SQLite; the watermark is persisted
+    // and derived from nothing, so dropping it hands an already-read thread
+    // its unread dot back.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+    const viewedAt = store.getState().threadLastViewedAt['thread-1'];
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'full');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.replies['reply-1a']).toBeUndefined();
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect(state.threadLastViewedAt['thread-1']).toBe(viewedAt);
+  });
+
   it('a hard delete after a hide still drops replies and threadLastViewedAt', () => {
     // The regression pin for a reducer that reads a MISSING ENTITY instead of
     // the pre-purge state: the narrow pass already removed `threads[id]`, so
@@ -1003,7 +1026,7 @@ describe('threadsSlice — purgeThreads (#923)', () => {
     store.getState().purgeThreads('conv-1', ['thread-1'], 'narrow');
     expect(store.getState().replies['reply-1a']).toBeDefined();
 
-    store.getState().purgeThreads('conv-1', ['thread-1'], 'full');
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'hard-delete');
 
     const state = store.getState();
     expect(state.replies['reply-1a']).toBeUndefined();
@@ -1060,6 +1083,27 @@ describe('threadsSlice — purgeThreads (#923)', () => {
     expect(state.replies['reply-head']).toBeDefined();
     expect(state.replyIdsByThread['head-1']).toEqual(['reply-head']);
     expect(notifications).toBe(1);
+  });
+
+  it('trimThreadsToHead keeps every trimmed row’s read watermark', () => {
+    // The trim ships in EVERY `PRUNE_MODE`, `off` included, and a trimmed row
+    // is only out of memory — the next hydrate lists it again. Dropping its
+    // watermark would give it an unread dot the member already cleared, and
+    // nothing can reconstruct the value: it is persisted and derived from no
+    // server field.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().mergeThreads('conv-1', [makeThread({ id: 'tail-1' })]);
+    store.getState().markThreadViewed('head-1');
+    store.getState().markThreadViewed('tail-1');
+    const tailViewedAt = store.getState().threadLastViewedAt['tail-1'];
+
+    store.getState().trimThreadsToHead('conv-1', ['head-1']);
+
+    const state = store.getState();
+    expect('tail-1' in state.threads).toBe(false);
+    expect(state.threadLastViewedAt['tail-1']).toBe(tailViewedAt);
+    expect(state.threadLastViewedAt['head-1']).toBeDefined();
   });
 });
 

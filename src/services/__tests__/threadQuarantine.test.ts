@@ -199,6 +199,64 @@ describe('§7b/§7c — quarantine and the hard-delete gate', () => {
       expect(mockPurgeThreads).not.toHaveBeenCalled();
       expect(report.hiddenIds).toEqual([]);
     });
+
+    it('hides nothing when the pass is aborted between the loop and the hide', async () => {
+      let valid = true;
+
+      const report = await onMode(async (engine) => {
+        // The world moves the instant the last 404 is recorded. That is the
+        // window the hide has to re-check for ITSELF: the loop's own
+        // `stillValid()` already ran (before this write), and the loop then
+        // ends — on a stop verdict, a cap, or simply running out of ids —
+        // without the hide ever learning that the pass died.
+        const base = mockQuarantine.recordThreadCheck.getMockImplementation();
+        mockQuarantine.recordThreadCheck.mockImplementationOnce((args) => {
+          base?.(args);
+          valid = false;
+        });
+        return engine.runConfirmAndPrune(['t1'], makeCtx({ stillValid: () => valid }));
+      });
+
+      // The 404 was observed and recorded — and then nothing acted on it.
+      expect(report.confirmed404).toBe(1);
+      expect(mockQuarantine.quarantineThread).not.toHaveBeenCalled();
+      expect(mockQuarantine.rows.get('t1')?.first404AtMs ?? null).toBeNull();
+      expect(mockPurgeThreads).not.toHaveBeenCalled();
+      expect(mockDeleteThreadsWithReplies).not.toHaveBeenCalled();
+      expect(report.hiddenIds).toEqual([]);
+    });
+
+    it('does not hide a thread that was opened during the confirm loop', async () => {
+      const open = new Set<string>();
+      let openedId = '';
+
+      const report = await onMode(async (engine) => {
+        // The member taps a push for the first candidate the moment its 404
+        // comes back. P7 was asked for it at the TOP of the loop, which by the
+        // time the hide runs can be many requests ago.
+        const base = mockQuarantine.recordThreadCheck.getMockImplementation();
+        mockQuarantine.recordThreadCheck.mockImplementationOnce((args) => {
+          base?.(args);
+          openedId = args.threadId;
+          open.add(args.threadId);
+        });
+        return engine.runConfirmAndPrune(
+          ['t1', 't2'],
+          makeCtx({ isThreadOpen: (id: string) => open.has(id) }),
+        );
+      });
+
+      expect(report.confirmed404).toBe(2);
+      // Exactly one of the two is hidden, and it is not the open one.
+      expect(report.hiddenIds).toHaveLength(1);
+      expect(report.hiddenIds).not.toContain(openedId);
+      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, report.hiddenIds, 'narrow');
+      // The open one keeps its BOOKKEEPING row and nothing more: no clock, no
+      // confirmation. The next pass, with its own fresh 404, can hide it once
+      // the screen is closed.
+      expect(mockQuarantine.rows.get(openedId)?.first404AtMs ?? null).toBeNull();
+      expect(mockQuarantine.rows.get(openedId)?.confirmations).toBe(0);
+    });
   });
 
   describe('S3 — the gate', () => {
@@ -285,7 +343,7 @@ describe('§7b/§7c — quarantine and the hard-delete gate', () => {
       expect(mockDeleteThreadsWithReplies).toHaveBeenCalledWith(['t1']);
       expect(mockTeardownMediaIds).toHaveBeenCalledWith(['m1', 'm2']);
       expect(mockPurgeThreads).toHaveBeenCalledTimes(1);
-      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1'], 'full');
+      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1'], 'hard-delete');
       // The evidence outlived its thread on purpose; now that the row is gone
       // it protects nothing.
       expect(mockQuarantine.deleteQuarantineRows).toHaveBeenCalledWith(['t1']);

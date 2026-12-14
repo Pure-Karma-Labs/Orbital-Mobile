@@ -114,7 +114,10 @@ function pagingStateEquals(
  *   writer of `replies` (setReplies, appendReplies, upsertReply, replaceReply,
  *   addOptimisticReply) writes the index in the same `set()`, so the index is
  *   a complete cover of the map.
- * - `replyIdsByThread` / `threadLastViewedAt` — keyed by thread id.
+ * - `replyIdsByThread` — keyed by thread id.
+ * - `threadLastViewedAt` — keyed by thread id, and its OWN treatment, because
+ *   it is the one persisted, non-reconstructible entry here: `'hard-delete'`
+ *   drops it and nothing else does. See {@link ThreadPurgeTreatment}.
  * - `activeThreadId` — a scalar; cleared only when it is one of the doomed.
  * - `threadListPaging` — UNTOUCHED on purpose. The slot belongs to
  *   `threadListWalk` (the only writer), a purge is not a page, and clearing it
@@ -126,7 +129,7 @@ const THREAD_PURGE_TREATMENT = {
   replies: 'replies-via-index',
   replyIdsByThread: 'by-thread-id',
   activeThreadId: 'active-thread-scalar',
-  threadLastViewedAt: 'by-thread-id',
+  threadLastViewedAt: 'watermark-by-thread-id',
   threadListPaging: 'untouched',
 } satisfies Record<
   keyof ThreadsState,
@@ -134,6 +137,7 @@ const THREAD_PURGE_TREATMENT = {
   | 'replies-via-index'
   | 'conversation-list'
   | 'active-thread-scalar'
+  | 'watermark-by-thread-id'
   | 'untouched'
 >;
 
@@ -158,6 +162,16 @@ const BY_THREAD_ID_KEYS = purgeKeysFor('by-thread-id');
 const REPLIES_VIA_INDEX_KEYS = purgeKeysFor('replies-via-index');
 const CONVERSATION_LIST_KEYS = purgeKeysFor('conversation-list');
 const ACTIVE_SCALAR_KEYS = purgeKeysFor('active-thread-scalar');
+const WATERMARK_KEYS = purgeKeysFor('watermark-by-thread-id');
+
+/**
+ * The watermark is reached by the SAME mechanism as `BY_THREAD_ID_KEYS` — a
+ * map keyed by thread id — and differs only in which treatments may touch it,
+ * which {@link treats} decides. Naming it separately in the manifest is what
+ * makes that difference visible; folding the two here is what stops the
+ * mechanism being written twice.
+ */
+const MAPS_KEYED_BY_THREAD_ID = [...BY_THREAD_ID_KEYS, ...WATERMARK_KEYS];
 
 /**
  * The keys the NARROW treatment may touch — the entity, the id list and the
@@ -173,11 +187,21 @@ const NARROW_PURGE_KEYS = new Set<keyof ThreadsState>([
   'activeThreadId',
 ]);
 
+/**
+ * The keys only a HARD DELETE may touch — just the read watermark, which is
+ * persisted and cannot be reconstructed from anything. A `'full'` purge is
+ * "this row is out of memory"; only `'hard-delete'` is "this row no longer
+ * exists", and only then is there nothing left for a watermark to be about.
+ */
+const HARD_DELETE_ONLY_KEYS = new Set<keyof ThreadsState>(WATERMARK_KEYS);
+
 function treats(
   key: keyof ThreadsState,
   treatment: ThreadPurgeTreatment,
 ): boolean {
-  return treatment === 'full' || NARROW_PURGE_KEYS.has(key);
+  if (HARD_DELETE_ONLY_KEYS.has(key)) return treatment === 'hard-delete';
+  if (NARROW_PURGE_KEYS.has(key)) return true;
+  return treatment === 'full' || treatment === 'hard-delete';
 }
 
 /**
@@ -218,7 +242,7 @@ function computeThreadPurge(
   const patch: Record<string, unknown> = {};
   let changed = false;
 
-  for (const key of BY_THREAD_ID_KEYS) {
+  for (const key of MAPS_KEYED_BY_THREAD_ID) {
     if (!treats(key, treatment)) continue;
     const next = withoutIds(
       state[key] as unknown as Record<string, unknown>,
@@ -396,8 +420,13 @@ export const createThreadsSlice: StateCreator<
     // leave `replies` / `replyIdsByThread` behind for every dropped id, which
     // leaked the whole walked tail's replies for as long as the session lived.
     // A trimmed row's replies are re-fetchable from the server or SQLite, so
-    // dropping them is free; the watermark goes with them because the
-    // conversation-level `lastReadAt` still covers those rows.
+    // dropping them is free.
+    //
+    // THE WATERMARK IS NOT: `threadLastViewedAt` is persisted and derived from
+    // nothing, so a trim that dropped it would hand a thread the member has
+    // already read its unread dot back — on a row that is only out of memory,
+    // in every PRUNE_MODE including `off`. `'full'` therefore stops short of
+    // it; see {@link ThreadPurgeTreatment}.
     const patch = computeThreadPurge(
       state,
       conversationId,

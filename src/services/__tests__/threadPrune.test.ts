@@ -140,7 +140,7 @@ describe('removeThreadsLocally', () => {
 
     expect(mockDeleteThreadsWithReplies).toHaveBeenCalledTimes(2);
     expect(mockPurgeThreads).toHaveBeenCalledTimes(1);
-    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ids, 'full');
+    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ids, 'hard-delete');
   });
 
   // `'keep'` is also what an UNKNOWN retention resolves to: §2 P10 maps
@@ -162,7 +162,7 @@ describe('removeThreadsLocally', () => {
     // The rows still go — `keep` is about media, not about the thread.
     expect(result.removed).toEqual(['t1', 't2']);
     expect(mockPurgeThreads).toHaveBeenCalledTimes(1);
-    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1', 't2'], 'full');
+    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1', 't2'], 'hard-delete');
   });
 
   it('the set queries reach reply media as well as thread media', async () => {
@@ -238,7 +238,7 @@ describe('removeThreadsLocally', () => {
     // The counts come from the repository, so a duplicated id would otherwise
     // be reported twice and the store write would carry it twice.
     expect(result.threads).toBe(2);
-    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1', 't2'], 'full');
+    expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, ['t1', 't2'], 'hard-delete');
   });
 
   describe('between chunks', () => {
@@ -300,7 +300,7 @@ describe('removeThreadsLocally', () => {
       // The store write still happens on an abort, covering ONLY the chunk
       // that committed — the rows the database no longer holds.
       expect(mockPurgeThreads).toHaveBeenCalledTimes(1);
-      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, chunk1, 'full');
+      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, chunk1, 'hard-delete');
     });
 
     it('aborts when a later chunk holds the open thread', async () => {
@@ -374,7 +374,7 @@ describe('removeThreadsLocally', () => {
       expect(result.threads).toBe(PRUNE_DELETE_CHUNK_SIZE);
       // One store write, covering the committed chunk only.
       expect(mockPurgeThreads).toHaveBeenCalledTimes(1);
-      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, chunk1, 'full');
+      expect(mockPurgeThreads).toHaveBeenCalledWith(CONVERSATION, chunk1, 'hard-delete');
     });
   });
 });

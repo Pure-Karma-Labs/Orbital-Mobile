@@ -93,6 +93,7 @@ function makeStore() {
     media: {},
     mediaIdsByThread: {},
     mediaIdsByReply: {},
+    mediaPurgeGeneration: 0,
     mergeMediaForThread: jest.fn(),
     mergeMediaForReply: jest.fn(),
     mergeMediaBatch: jest.fn(),
@@ -101,6 +102,7 @@ function makeStore() {
     updateMediaDownloadState: jest.fn(),
     updateMediaUploadState: jest.fn(),
     removeMedia: jest.fn(),
+    removeMediaBatch: jest.fn(),
     removeMediaForAuthor: jest.fn(),
     removeMediaForAuthors: jest.fn(),
 
@@ -744,5 +746,452 @@ describe('lastReplyAt authoritative writes (#897)', () => {
     );
 
     expect(store.getState().threads['thread-1'].lastReplyAt).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #923 — additive paging
+// ---------------------------------------------------------------------------
+
+describe('threadsSlice — mergeThreads (#923)', () => {
+  it('appends new ids and returns the new-id count', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1', createdAt: 3000 })]);
+
+    const added = store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'head-1', createdAt: 3000 }),
+      makeThread({ id: 'tail-1', createdAt: 2000 }),
+      makeThread({ id: 'tail-2', createdAt: 1000 }),
+    ]);
+
+    expect(added).toBe(2);
+    expect(store.getState().threadIdsByConversation['conv-1']).toEqual([
+      'head-1',
+      'tail-1',
+      'tail-2',
+    ]);
+  });
+
+  it('counts an id repeated within one page once', () => {
+    const store = makeStore();
+
+    const added = store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'tail-1' }),
+      makeThread({ id: 'tail-1' }),
+    ]);
+
+    expect(added).toBe(1);
+    expect(store.getState().threadIdsByConversation['conv-1']).toEqual(['tail-1']);
+  });
+
+  it('returns 0 and keeps the id-array identity when a page adds nothing', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    const idsBefore = store.getState().threadIdsByConversation;
+
+    const added = store.getState().mergeThreads('conv-1', [makeThread({ id: 'head-1' })]);
+
+    expect(added).toBe(0);
+    expect(store.getState().threadIdsByConversation).toBe(idsBefore);
+  });
+
+  it('never lowers recency by default, and lowers it authoritatively (#897)', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1', lastReplyAt: 9000 })]);
+
+    store.getState().mergeThreads('conv-1', [makeThread({ id: 'thread-1', lastReplyAt: null })]);
+    expect(store.getState().threads['thread-1'].lastReplyAt).toBe(9000);
+
+    store.getState().mergeThreads(
+      'conv-1',
+      [makeThread({ id: 'thread-1', lastReplyAt: null })],
+      { authoritativeRecency: true },
+    );
+    expect(store.getState().threads['thread-1'].lastReplyAt).toBeNull();
+  });
+
+  it('leaves other conversations alone', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-2', [makeThread({ id: 'other-1', conversationId: 'conv-2' })]);
+
+    store.getState().mergeThreads('conv-1', [makeThread({ id: 'tail-1' })]);
+
+    expect(store.getState().threadIdsByConversation['conv-2']).toEqual(['other-1']);
+  });
+});
+
+describe('threadsSlice — trimThreadsToHead (#923)', () => {
+  it('drops walked ids and their entities, keeping the head page', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'tail-1' }),
+      makeThread({ id: 'tail-2' }),
+    ]);
+
+    store.getState().trimThreadsToHead('conv-1', ['head-1']);
+
+    expect(store.getState().threadIdsByConversation['conv-1']).toEqual(['head-1']);
+    expect('tail-1' in store.getState().threads).toBe(false);
+    expect('tail-2' in store.getState().threads).toBe(false);
+    expect(store.getState().threads['head-1']).toBeDefined();
+  });
+
+  it('keeps a pending row and the active thread even when they are not in keepIds', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().addOptimisticThread(makeThread({ id: 'optimistic-1' }));
+    store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'tail-1' }),
+      makeThread({ id: 'tail-open' }),
+    ]);
+    store.getState().setActiveThread('tail-open');
+
+    store.getState().trimThreadsToHead('conv-1', new Set(['head-1']));
+
+    const ids = store.getState().threadIdsByConversation['conv-1'];
+    expect(ids).toContain('head-1');
+    expect(ids).toContain('optimistic-1');
+    expect(ids).toContain('tail-open');
+    expect(ids).not.toContain('tail-1');
+  });
+
+  it('is a no-op for an unknown conversation', () => {
+    const store = makeStore();
+    const before = store.getState().threads;
+
+    store.getState().trimThreadsToHead('conv-unknown', ['anything']);
+
+    expect(store.getState().threads).toBe(before);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #923 — the shared thread purge
+// ---------------------------------------------------------------------------
+
+describe('threadsSlice — purgeThreads (#923)', () => {
+  const pagingSlot = {
+    hasMore: true,
+    loadingMore: false,
+    loadMoreFailed: false,
+    totalCount: 120,
+    reopenCount: 0,
+  };
+
+  /**
+   * Two threads of conv-1, each with its own replies, its own read watermark
+   * and one shared paging slot — i.e. every key the purge manifest classifies
+   * is populated before the pass runs.
+   */
+  function seedTwoThreads() {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [
+      makeThread({ id: 'thread-1', createdAt: 2000 }),
+      makeThread({ id: 'thread-2', createdAt: 1000 }),
+    ]);
+    store.getState().setReplies('thread-1', [
+      makeReply({ id: 'reply-1a', threadId: 'thread-1' }),
+      makeReply({ id: 'reply-1b', threadId: 'thread-1' }),
+    ]);
+    store.getState().setReplies('thread-2', [
+      makeReply({ id: 'reply-2a', threadId: 'thread-2' }),
+    ]);
+    store.getState().markThreadViewed('thread-1');
+    store.getState().markThreadViewed('thread-2');
+    store.getState().setThreadListPaging('conv-1', pagingSlot);
+    store.getState().setActiveThread('thread-1');
+    return store;
+  }
+
+  it('purgeThreads: one set() per pass, id-list key survives, every treated key honoured', () => {
+    const store = seedTwoThreads();
+    const pagingBefore = store.getState().threadListPaging['conv-1'];
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    // `'hard-delete'` is the widest treatment, so this is the case that pins
+    // the whole manifest — including the watermark, which only it may drop.
+    store.getState().purgeThreads('conv-1', ['thread-1', 'thread-2'], 'hard-delete');
+    unsubscribe();
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect('thread-2' in state.threads).toBe(false);
+    // The conversation's ENTRY survives an emptying purge:
+    // `handleImportCompleted` reads `undefined` as "never loaded".
+    expect('conv-1' in state.threadIdsByConversation).toBe(true);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    // Replies are reached THROUGH replyIdsByThread, never scanned — the key
+    // the old boolean manifest would have silently no-op'd.
+    expect(Object.keys(state.replies)).toEqual([]);
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect('thread-2' in state.replyIdsByThread).toBe(false);
+    expect('thread-1' in state.threadLastViewedAt).toBe(false);
+    expect('thread-2' in state.threadLastViewedAt).toBe(false);
+    expect(state.activeThreadId).toBeNull();
+    // threadListPaging is UNTOUCHED on purpose: a purge is not a page, and a
+    // fresh object there re-renders both list screens.
+    expect(state.threadListPaging['conv-1']).toBe(pagingBefore);
+    expect(state.threadListPaging['conv-1']).toEqual(pagingSlot);
+    expect(notifications).toBe(1);
+  });
+
+  it('no set() when nothing would change — every treated key', () => {
+    // The seeded state has a non-empty conversation list, replies and
+    // watermarks for OTHER threads, and an active thread — none of which the
+    // doomed ids appear in. A destructive pass that finds nothing must not
+    // re-render a list or trigger the MMKV persist.
+    const store = seedTwoThreads();
+    const before = store.getState();
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'full');
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'narrow');
+    store.getState().purgeThreads('conv-1', ['ghost-1', 'ghost-2'], 'hard-delete');
+    // An empty id set is a no-op too, whatever the treatment.
+    store.getState().purgeThreads('conv-1', [], 'full');
+    store.getState().purgeThreads('conv-1', new Set<string>(), 'hard-delete');
+    unsubscribe();
+
+    expect(store.getState()).toBe(before);
+    expect(notifications).toBe(0);
+  });
+
+  it('an ABSENT conversation key stays absent', () => {
+    // The mirror of the surviving-entry rule: a purge must never CREATE the
+    // entry either, or a list that was never loaded would read as loaded+empty.
+    const store = makeStore();
+    store.getState().upsertThread(makeThread({ id: 'thread-1', conversationId: 'conv-1' }));
+
+    store.getState().purgeThreads('conv-unknown', ['thread-1'], 'full');
+
+    expect('conv-unknown' in store.getState().threadIdsByConversation).toBe(false);
+    // The entity leg still ran — only the list leg was skipped.
+    expect('thread-1' in store.getState().threads).toBe(false);
+  });
+
+  it('narrow treatment keeps threadLastViewedAt', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'narrow');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    // A DM thread row IS a message: losing its watermark resurrects an unread
+    // badge for a conversation the member has already read.
+    expect(state.replies['reply-1a']).toBeDefined();
+    expect(state.replyIdsByThread['thread-1']).toEqual(['reply-1a']);
+    expect(state.threadLastViewedAt['thread-1']).toBeDefined();
+  });
+
+  it('the FULL treatment drops replies but keeps threadLastViewedAt', () => {
+    // `'full'` means "this row is out of memory", not "this row is gone". The
+    // replies come back from the server or SQLite; the watermark is persisted
+    // and derived from nothing, so dropping it hands an already-read thread
+    // its unread dot back.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+    const viewedAt = store.getState().threadLastViewedAt['thread-1'];
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'full');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.replies['reply-1a']).toBeUndefined();
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect(state.threadLastViewedAt['thread-1']).toBe(viewedAt);
+  });
+
+  it('a hard delete after a hide still drops replies and threadLastViewedAt', () => {
+    // The regression pin for a reducer that reads a MISSING ENTITY instead of
+    // the pre-purge state: the narrow pass already removed `threads[id]`, so
+    // the later full pass has only replyIdsByThread to reach the replies by.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'narrow');
+    expect(store.getState().replies['reply-1a']).toBeDefined();
+
+    store.getState().purgeThreads('conv-1', ['thread-1'], 'hard-delete');
+
+    const state = store.getState();
+    expect(state.replies['reply-1a']).toBeUndefined();
+    expect('thread-1' in state.replyIdsByThread).toBe(false);
+    expect('thread-1' in state.threadLastViewedAt).toBe(false);
+  });
+
+  it('removeThread passes the narrow set', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1' })]);
+    store.getState().setReplies('thread-1', [makeReply({ id: 'reply-1a' })]);
+    store.getState().markThreadViewed('thread-1');
+    store.getState().setActiveThread('thread-1');
+
+    store.getState().removeThread('thread-1');
+
+    const state = store.getState();
+    expect('thread-1' in state.threads).toBe(false);
+    expect(state.threadIdsByConversation['conv-1']).toEqual([]);
+    expect(state.replies['reply-1a']).toBeDefined();
+    expect(state.replyIdsByThread['thread-1']).toEqual(['reply-1a']);
+    expect(state.threadLastViewedAt['thread-1']).toBeDefined();
+    expect(state.activeThreadId).toBeNull();
+  });
+
+  it('trimThreadsToHead delegates and no longer leaks replies', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().mergeThreads('conv-1', [
+      makeThread({ id: 'tail-1' }),
+      makeThread({ id: 'tail-2' }),
+    ]);
+    store.getState().setReplies('head-1', [makeReply({ id: 'reply-head', threadId: 'head-1' })]);
+    store.getState().setReplies('tail-1', [makeReply({ id: 'reply-tail-1', threadId: 'tail-1' })]);
+    store.getState().setReplies('tail-2', [makeReply({ id: 'reply-tail-2', threadId: 'tail-2' })]);
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    store.getState().trimThreadsToHead('conv-1', ['head-1']);
+    unsubscribe();
+
+    const state = store.getState();
+    expect(state.threadIdsByConversation['conv-1']).toEqual(['head-1']);
+    expect('tail-1' in state.threads).toBe(false);
+    expect('tail-2' in state.threads).toBe(false);
+    // The leak the delegation fixes: the entities went, every walked row's
+    // replies stayed in memory for the life of the session.
+    expect(state.replies['reply-tail-1']).toBeUndefined();
+    expect(state.replies['reply-tail-2']).toBeUndefined();
+    expect('tail-1' in state.replyIdsByThread).toBe(false);
+    expect('tail-2' in state.replyIdsByThread).toBe(false);
+    expect(state.replies['reply-head']).toBeDefined();
+    expect(state.replyIdsByThread['head-1']).toEqual(['reply-head']);
+    expect(notifications).toBe(1);
+  });
+
+  it('trimThreadsToHead keeps every trimmed row’s read watermark', () => {
+    // The trim ships in EVERY `PRUNE_MODE`, `off` included, and a trimmed row
+    // is only out of memory — the next hydrate lists it again. Dropping its
+    // watermark would give it an unread dot the member already cleared, and
+    // nothing can reconstruct the value: it is persisted and derived from no
+    // server field.
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+    store.getState().mergeThreads('conv-1', [makeThread({ id: 'tail-1' })]);
+    store.getState().markThreadViewed('head-1');
+    store.getState().markThreadViewed('tail-1');
+    const tailViewedAt = store.getState().threadLastViewedAt['tail-1'];
+
+    store.getState().trimThreadsToHead('conv-1', ['head-1']);
+
+    const state = store.getState();
+    expect('tail-1' in state.threads).toBe(false);
+    expect(state.threadLastViewedAt['tail-1']).toBe(tailViewedAt);
+    expect(state.threadLastViewedAt['head-1']).toBeDefined();
+  });
+});
+
+describe('threadsSlice — cacheThreadEntities (#923)', () => {
+  it('writes entities without listing them', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'head-1' })]);
+
+    store.getState().cacheThreadEntities([makeThread({ id: 'searched-1', title: 'Found' })]);
+
+    expect(store.getState().threads['searched-1'].title).toBe('Found');
+    expect(store.getState().threadIdsByConversation['conv-1']).toEqual(['head-1']);
+  });
+
+  it('never lowers a stored recency', () => {
+    const store = makeStore();
+    store.getState().setThreads('conv-1', [makeThread({ id: 'thread-1', lastReplyAt: 9000 })]);
+
+    store.getState().cacheThreadEntities([makeThread({ id: 'thread-1', lastReplyAt: 10 })]);
+
+    expect(store.getState().threads['thread-1'].lastReplyAt).toBe(9000);
+  });
+});
+
+describe('threadsSlice — threadListPaging (#923)', () => {
+  const slot = {
+    hasMore: true,
+    loadingMore: false,
+    loadMoreFailed: false,
+    totalCount: 120,
+    reopenCount: 0,
+  };
+
+  it('starts empty', () => {
+    expect(makeStore().getState().threadListPaging).toEqual({});
+  });
+
+  it('writes and clears one conversation slot', () => {
+    const store = makeStore();
+
+    store.getState().setThreadListPaging('conv-1', slot);
+    expect(store.getState().threadListPaging['conv-1']).toBe(slot);
+
+    store.getState().setThreadListPaging('conv-1', null);
+    expect('conv-1' in store.getState().threadListPaging).toBe(false);
+  });
+
+  it('clears every slot at once', () => {
+    const store = makeStore();
+    store.getState().setThreadListPaging('conv-1', slot);
+    store.getState().setThreadListPaging('conv-2', slot);
+
+    store.getState().clearThreadListPaging();
+
+    expect(store.getState().threadListPaging).toEqual({});
+  });
+
+  it('keeps the existing slot when a transition changes nothing', () => {
+    // The walk commits on every transition, and a head refresh of an idle
+    // walk re-states the same values. A fresh object there is a changed
+    // reference for `useThreadListPagingState` — i.e. a re-render of the whole
+    // list for no visible change.
+    const store = makeStore();
+    store.getState().setThreadListPaging('conv-1', slot);
+    const written = store.getState().threadListPaging['conv-1'];
+    const record = store.getState().threadListPaging;
+
+    store.getState().setThreadListPaging('conv-1', { ...slot });
+
+    expect(store.getState().threadListPaging['conv-1']).toBe(written);
+    // The containing record is untouched too, so no other subscriber wakes.
+    expect(store.getState().threadListPaging).toBe(record);
+  });
+
+  it.each([
+    ['hasMore', { hasMore: false }],
+    ['loadingMore', { loadingMore: true }],
+    ['loadMoreFailed', { loadMoreFailed: true }],
+    ['totalCount', { totalCount: 121 }],
+    ['reopenCount', { reopenCount: 1 }],
+  ])('writes a new slot when %s changes', (_field, change) => {
+    const store = makeStore();
+    store.getState().setThreadListPaging('conv-1', slot);
+    const written = store.getState().threadListPaging['conv-1'];
+
+    store.getState().setThreadListPaging('conv-1', { ...slot, ...change });
+
+    expect(store.getState().threadListPaging['conv-1']).not.toBe(written);
+    expect(store.getState().threadListPaging['conv-1']).toEqual({ ...slot, ...change });
   });
 });

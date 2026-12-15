@@ -16,6 +16,7 @@
 // reaches native modules at runtime.
 // ---------------------------------------------------------------------------
 
+import { formatDateWithYear } from '../../../utils/formatPostTimestamp';
 import { SKIP_REASON_CLASS } from '../../../services/metaImport/types';
 import * as copy from '../importCopy';
 import {
@@ -36,6 +37,7 @@ import {
   PAUSE_COPY,
   PHOTOS_REDOWNLOAD_NOTE,
   PICK_FAILURE_COPY,
+  RETENTION_UNKNOWN_LINE,
   SHARE_ROW_CAP,
   SKIP_REASON_COPY,
   SOURCE_CHOICE_BODY,
@@ -58,6 +60,8 @@ import {
   describeOtherImportBlockedSummary,
   describeOtherImportOpen,
   describeOtherSourceOffer,
+  describePreflightLines,
+  describeRetentionLine,
   describeSummaryLines,
   formatCountdown,
   plural,
@@ -764,6 +768,56 @@ describe('totalUnmigrated', () => {
 });
 
 // ---------------------------------------------------------------------------
+// describeRetentionLine — THREE states, and silence belongs to exactly one
+//
+// `undefined` is the NORMAL pre-load answer, not an edge case: #923 §0b strips
+// `contentRetentionDays` from every rehydrated conversation row, so until
+// `loadConversations` resolves the orbit's setting is unknown. Rendering that
+// as silence tells the member their posts are kept — the one thing we may not
+// promise from a value we never read.
+// ---------------------------------------------------------------------------
+
+describe('describeRetentionLine (#923 §0b)', () => {
+  it('a NUMBER dates the deletion from the import day', () => {
+    const line = describeRetentionLine(30, NOW);
+
+    expect(line).not.toBeNull();
+    expect(line).toContain('30 days');
+    expect(line).toContain(formatDateWithYear(NOW + 30 * 24 * 60 * 60 * 1000));
+  });
+
+  it('NULL is the only silence: the orbit keeps posts', () => {
+    expect(describeRetentionLine(null, NOW)).toBeNull();
+  });
+
+  it('UNDEFINED warns cautiously, and never claims the posts are kept', () => {
+    const line = describeRetentionLine(undefined, NOW);
+
+    expect(line).toBe(RETENTION_UNKNOWN_LINE);
+    // No invented number and no invented date.
+    expect(line).not.toMatch(/\d/);
+    expect(line).not.toContain(formatDateWithYear(NOW));
+  });
+
+  it('the preflight body carries the cautious line for an unloaded orbit', () => {
+    // The race this closes: the import flow opens from a cold start, before
+    // `loadConversations` has resolved, and the deletion warning went missing.
+    const lines = describePreflightLines(
+      makePreflight({ contentRetentionDays: undefined }),
+      NOW,
+    );
+
+    expect(lines).toContain(RETENTION_UNKNOWN_LINE);
+  });
+
+  it('the summary body carries it too, with no preflight in hand', () => {
+    const lines = describeSummaryLines(makeSummary({ created: 4 }), null, NOW);
+
+    expect(lines).toContain(RETENTION_UNKNOWN_LINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // §5 BRAND AUDIT
 //
 // The audit walks `import * as copy` rather than an enumerated list, so a
@@ -882,6 +936,7 @@ const CALL_FIXTURES: Readonly<Record<string, readonly CallArgs[]>> = {
   ]),
   describeRetentionLine: [
     [null, NOW],
+    [undefined, NOW],
     [30, NOW],
     [1, NOW],
   ],

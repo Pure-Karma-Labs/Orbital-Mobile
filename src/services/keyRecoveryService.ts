@@ -39,6 +39,11 @@ import { resetImportRunnerState, resumeImportAtLaunch } from './metaImport/impor
 import { clearIdentityInflightState } from './crypto/identityKeyAccess';
 import { captureError } from './telemetry';
 import { clearMessageHandlerState } from './websocket/messageHandler';
+import { clearThreadListPaging } from './threadListWalk';
+import { clearPrunePasses } from './threadPrunePass';
+import { clearPruneSession } from './threadPrune';
+import { clearMountedThreads } from './mountedThreadDetails';
+import { clearQuarantine } from '../database/repositories/threadQuarantineRepository';
 import { loadEciesLockState } from './crypto/downgradeProtection';
 import {
   loadConversations,
@@ -501,6 +506,37 @@ async function doRecoverIdentityKeys(
       }
       try {
         clearMessageHandlerState();
+      } catch {
+        /* best-effort */
+      }
+      // #923: the walk map and every paging slot. Cursors encode row identity
+      // for the account this recovery is leaving behind.
+      try {
+        clearThreadListPaging();
+      } catch {
+        /* best-effort */
+      }
+      // #923 PR B2: the pruning pass's premises, the session's 404 proofs, the
+      // mounted-detail registry and the quarantine rows. A recovery rewrites
+      // the account's content from the server, so a hide proved against the
+      // pre-recovery session must not survive it.
+      try {
+        clearPrunePasses();
+      } catch {
+        /* best-effort */
+      }
+      try {
+        clearPruneSession();
+      } catch {
+        /* best-effort */
+      }
+      try {
+        clearMountedThreads();
+      } catch {
+        /* best-effort */
+      }
+      try {
+        clearQuarantine();
       } catch {
         /* best-effort */
       }

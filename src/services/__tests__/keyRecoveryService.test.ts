@@ -214,6 +214,26 @@ jest.mock('../crypto/identityKeyAccess', () => ({
   clearIdentityInflightState: jest.fn(),
 }));
 
+// #923 PR B2: the four pruning clears the recovery owes, beside the walk clear
+// and factory-mocked for the same reason the repositories above are — the real
+// modules reach SQLite and the thread list — and so the clears are OBSERVABLE.
+const mockClearPrunePasses = jest.fn();
+jest.mock('../threadPrunePass', () => ({
+  clearPrunePasses: () => mockClearPrunePasses(),
+}));
+const mockClearPruneSession = jest.fn();
+jest.mock('../threadPrune', () => ({
+  clearPruneSession: () => mockClearPruneSession(),
+}));
+const mockClearMountedThreads = jest.fn();
+jest.mock('../mountedThreadDetails', () => ({
+  clearMountedThreads: () => mockClearMountedThreads(),
+}));
+const mockClearQuarantine = jest.fn();
+jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
+  clearQuarantine: (...args: unknown[]) => mockClearQuarantine(...args),
+}));
+
 // Mock the whole store module
 const mockSetUser = jest.fn();
 const mockUpdateProfile = jest.fn();
@@ -370,6 +390,22 @@ describe('recoverIdentityKeys — orchestration', () => {
     expect(result.status).toBe('success');
     expect(mockRemoveItem).toHaveBeenCalledWith('lastUserId');
     expect(mockRemoveItem).toHaveBeenCalledWith('bundleUploaded');
+  });
+
+  // #923 PR B2: a recovery rewrites this account's content from the server, so
+  // a hide proved against the pre-recovery session — and the premises the pass
+  // was armed from — must not survive it. This path never calls `localWipe`,
+  // so nothing else here would clear them.
+  it('key recovery clears the prune passes and the quarantine', async () => {
+    const result = await recoverIdentityKeys('password123', false);
+    expect(result.status).toBe('success');
+
+    expect(mockClearPrunePasses).toHaveBeenCalledTimes(1);
+    expect(mockClearPruneSession).toHaveBeenCalledTimes(1);
+    expect(mockClearMountedThreads).toHaveBeenCalledTimes(1);
+    // The whole table: no conversation argument.
+    expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
+    expect(mockClearQuarantine).toHaveBeenCalledWith();
   });
 });
 

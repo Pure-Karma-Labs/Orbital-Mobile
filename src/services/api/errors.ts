@@ -151,11 +151,17 @@ const VALIDATION_REASON_MESSAGES = Object.freeze({
  * `IMPORT_ITEM_INVALID` / `IMPORT_DATE_INVALID` / `IMPORT_MEDIA_NOT_OWNED`
  * are in NEITHER registry on purpose: they are per-item codes inside a 200,
  * so they never reach a ValidationError at all.
+ *
+ * `INVALID_CURSOR` (#923) joins them for the same reason: the thread-list walk
+ * routes on it (drop the cursor, return to the head of the list) and the member
+ * sees a list that reloaded, not a sentence about cursors. It is reachable only
+ * from a cursor this client itself sent back.
  */
 const SILENT_VALIDATION_REASONS = Object.freeze({
   IMPORT_BATCH_TOO_LARGE: 1,
   IMPORT_DECLARED_INVALID: 1,
   IMPORT_MEDIA_TYPE_UNSUPPORTED: 1,
+  INVALID_CURSOR: 1,
 });
 
 /**
@@ -268,6 +274,35 @@ export class NotFoundError extends ApiError {
   constructor(serverMessage?: string) {
     super('Not found', 404, 'NOT_FOUND', false, serverMessage);
     this.name = 'NotFoundError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+/**
+ * A 404 from the thread DETAIL route specifically — the row is not there.
+ *
+ * Narrower than {@link NotFoundError} on purpose, and the narrowness is the
+ * safeguard (#923). `loadThread` touches three endpoints: the thread detail,
+ * the group key and the replies page. Any of them can answer 404, but only the
+ * FIRST is evidence about the thread row: the detail route 404s exactly when
+ * `orbital_threads` has no such id (it answers 403 for a non-member and
+ * carries no author block filter). A 404 from the key leg or the replies leg
+ * means something else entirely and must never be read as "this thread is
+ * gone".
+ *
+ * So `loadThread` wraps ONLY the `getThread` call in this subclass, and every
+ * destructive or hiding consumer tests `e instanceof ThreadRowMissingError` —
+ * never the base class, which would also catch the other two legs.
+ *
+ * THE ONE THROWER is `threadService.loadThread`, in a `try` around the
+ * `getThread` call alone. The group-key leg and the replies leg of the same
+ * function deliberately keep their bare {@link NotFoundError}; widening that
+ * `try` by one line is all it would take to make a live thread dismissible.
+ */
+export class ThreadRowMissingError extends NotFoundError {
+  constructor(serverMessage?: string) {
+    super(serverMessage);
+    this.name = 'ThreadRowMissingError';
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }

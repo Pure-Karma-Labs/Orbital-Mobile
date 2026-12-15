@@ -89,6 +89,14 @@ jest.mock('../../threadService', () => ({
   getKnownThreadAuthorId: jest.fn(() => null),
   // #927: handleImportCompleted refetches the orbit's list.
   loadThreadsForGroup: jest.fn(() => Promise.resolve([])),
+  // #923: mocked only so the import_completed tests can pin it as NEVER
+  // called — a socket event must not spend the member's page budget behind
+  // their back.
+  loadMoreThreadsForGroup: jest.fn(),
+  // #923 PR B2: both handlers call this restore seam before touching the
+  // store — without the mock every new_thread/new_reply test throws on an
+  // undefined import. Returns [] (nothing was hidden) by default.
+  restoreQuarantinedThreads: jest.fn(() => []),
 }));
 
 const mockMarkConversationReadEverywhere = jest.fn();
@@ -162,7 +170,7 @@ import {
 import { refreshAndCompareIdentityKey, compareAndPersistIdentityKey } from '../../crypto/identityKeyAccess';
 import { base64ToArrayBuffer } from '../../crypto/utils';
 import { submitWrappedKey } from '../../api/groups';
-import { decryptThreadFields, decryptReplyBody, applyReplyToParentThread, getKnownThreadAuthorId, loadThreadsForGroup } from '../../threadService';
+import { decryptThreadFields, decryptReplyBody, applyReplyToParentThread, getKnownThreadAuthorId, loadThreadsForGroup, loadMoreThreadsForGroup, restoreQuarantinedThreads } from '../../threadService';
 import { useAppStore } from '../../../stores/useAppStore';
 import { saveThread as dbSaveThread } from '../../../database/repositories/threadRepository';
 import { saveReply as dbSaveReply } from '../../../database/repositories/replyRepository';
@@ -175,6 +183,7 @@ const mockDecryptThreadFields = decryptThreadFields as jest.MockedFunction<typeo
 const mockDecryptReplyBody = decryptReplyBody as jest.MockedFunction<typeof decryptReplyBody>;
 const mockApplyReplyToParentThread = applyReplyToParentThread as jest.MockedFunction<typeof applyReplyToParentThread>;
 const mockGetKnownThreadAuthorId = getKnownThreadAuthorId as jest.MockedFunction<typeof getKnownThreadAuthorId>;
+const mockRestoreQuarantinedThreads = restoreQuarantinedThreads as jest.MockedFunction<typeof restoreQuarantinedThreads>;
 const mockWrapGroupKey = wrapGroupKey as jest.MockedFunction<typeof wrapGroupKey>;
 const mockEvictPendingCache = evictPendingCache as jest.MockedFunction<typeof evictPendingCache>;
 const mockSubmitWrappedKey = submitWrappedKey as jest.MockedFunction<typeof submitWrappedKey>;
@@ -602,6 +611,33 @@ describe('new_reply broadcast', () => {
     expect(mockUpsertReply).toHaveBeenCalledTimes(1);
 
     consoleSpy.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// quarantine restore seam (#923 PR B2)
+// ---------------------------------------------------------------------------
+
+describe('quarantine restore seam (#923 PR B2)', () => {
+  it('new_thread and new_reply restore', async () => {
+    await handleServerMessage(makeNewThreadMessage());
+
+    expect(mockRestoreQuarantinedThreads).toHaveBeenCalledTimes(1);
+    expect(mockRestoreQuarantinedThreads).toHaveBeenCalledWith([testUUID('thread-ws-1')]);
+    expect(mockUpsertThread).toHaveBeenCalledTimes(1);
+    // The ORDER is the point: a restore AFTER the upsert would re-list a row
+    // the exclusion Set still hides, so the next hydrate would drop it again.
+    expect(mockRestoreQuarantinedThreads.mock.invocationCallOrder[0]).toBeLessThan(
+      mockUpsertThread.mock.invocationCallOrder[0],
+    );
+
+    mockRestoreQuarantinedThreads.mockClear();
+
+    // The reply's PARENT thread id, not the reply id.
+    await handleServerMessage(makeNewReplyMessage());
+
+    expect(mockRestoreQuarantinedThreads).toHaveBeenCalledTimes(1);
+    expect(mockRestoreQuarantinedThreads).toHaveBeenCalledWith([testUUID('thread-1')]);
   });
 });
 
@@ -2463,6 +2499,9 @@ describe('handleBroadcast — import_completed', () => {
   const mockLoadThreadsForGroup = loadThreadsForGroup as jest.MockedFunction<
     typeof loadThreadsForGroup
   >;
+  const mockLoadMoreThreadsForGroup = loadMoreThreadsForGroup as jest.MockedFunction<
+    typeof loadMoreThreadsForGroup
+  >;
   const ORBIT = testUUID('import-orbit');
 
   const orbitRow = {
@@ -2525,14 +2564,23 @@ describe('handleBroadcast — import_completed', () => {
   beforeEach(() => {
     mockLoadThreadsForGroup.mockClear();
     mockLoadThreadsForGroup.mockResolvedValue([]);
+    mockLoadMoreThreadsForGroup.mockClear();
     seed();
   });
 
-  it('refetches the orbit exactly once', async () => {
+  it('refetches the orbit exactly once, with no options — it MERGES', async () => {
     await handleServerMessage(message());
 
     expect(mockLoadThreadsForGroup).toHaveBeenCalledTimes(1);
+    // ANOTHER member's import, so the refetch merges rather than reopening
+    // (#923): the default `tail` keeps whatever this member has paged in, and
+    // their scroll position with it. Pinned as EXACTLY one argument — passing
+    // `{ tail: 'drop' }` here would yank the list back to its head under a
+    // member who is reading it.
     expect(mockLoadThreadsForGroup).toHaveBeenCalledWith(ORBIT);
+    expect(mockLoadThreadsForGroup.mock.calls[0]).toHaveLength(1);
+    // A socket event never spends the member's page budget on its own.
+    expect(mockLoadMoreThreadsForGroup).not.toHaveBeenCalled();
   });
 
   it('has NO unread, badge, recency or notification side effects', async () => {

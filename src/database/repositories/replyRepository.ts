@@ -22,16 +22,49 @@ import type { Reply } from '../../types/store';
 // ============================================================
 
 /**
- * Insert or replace a reply row. Writes plaintext columns only;
- * encrypted blob columns are left NULL.
+ * The exact statement {@link saveReply} binds.
+ *
+ * Exported for ONE reason: `migrations.ddl.test.ts` executes it against the
+ * real migration chain on `node:sqlite`, and a hand copy there could drift out
+ * of the rowid coupling it exists to prove. Nothing else may use it — every
+ * writer of orbital_replies goes through `saveReply`.
+ */
+export const SAVE_REPLY_SQL = `INSERT INTO orbital_replies
+    (id, thread_id, author_id, body, author_username,
+     parent_reply_id, depth, created_at, updated_at, sync_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      thread_id = excluded.thread_id,
+      author_id = excluded.author_id,
+      body = excluded.body,
+      author_username = excluded.author_username,
+      parent_reply_id = excluded.parent_reply_id,
+      depth = excluded.depth,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at,
+      sync_status = excluded.sync_status,
+      body_encrypted = NULL,
+      body_iv = NULL`;
+
+/**
+ * Insert or update a reply row. Writes plaintext columns only;
+ * encrypted blob columns are explicitly NULLed.
+ *
+ * UPSERT, never `INSERT OR REPLACE` (#923 migration 011). The FTS5 index is
+ * keyed on this row's **rowid**: REPLACE deletes the row and inserts a new one,
+ * taking a new rowid, which orphans the old `reply_fts` row PERMANENTLY —
+ * nothing can delete a rowid that no longer exists. `ON CONFLICT(id) DO UPDATE`
+ * keeps the rowid and fires `reply_fts_au`, so the index stays one row per
+ * reply. A `check-security-invariants` clause bans the REPLACE form here.
+ *
+ * The `DO UPDATE SET` must list EVERY non-id column, and must keep NULLing
+ * `body_encrypted`/`body_iv`: that is what makes it byte-equivalent to the
+ * REPLACE it replaced (REPLACE left unlisted columns at their defaults). A
+ * column added to this table without a line here would silently keep its old
+ * value on the next server page.
  */
 export function saveReply(reply: Reply): void {
   if (!isDatabaseInitialized()) return;
-
-  const sql = `INSERT OR REPLACE INTO orbital_replies
-    (id, thread_id, author_id, body, author_username,
-     parent_reply_id, depth, created_at, updated_at, sync_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
   const params = [
     reply.id,
@@ -40,13 +73,22 @@ export function saveReply(reply: Reply): void {
     reply.body ?? null,
     reply.authorUsername,
     reply.parentReplyId ?? null,
-    reply.depth,
+    // The two NOT NULL-with-default columns are coalesced at the bind, to their
+    // own schema defaults (migration 004: `depth INTEGER NOT NULL DEFAULT 0`,
+    // `sync_status TEXT NOT NULL DEFAULT 'synced'`). See the matching block in
+    // threadRepository.saveThread: `INSERT OR REPLACE` substituted the column
+    // default for a NULL here, the #923 UPSERT ABORTS, and the abort propagates
+    // out of `saveReplyBatch`'s transaction — so one malformed reply cost a
+    // whole thread's replies their local cache. `??`, never `||`, so an
+    // empty-string syncStatus stays unsynced (it shields its thread from the
+    // prune; see replyRepository.getThreadIdsWithUnsyncedReplies).
+    reply.depth ?? 0,
     Math.floor(reply.createdAt),
     Math.floor(reply.updatedAt),
-    reply.syncStatus,
+    reply.syncStatus ?? 'synced',
   ];
 
-  execute(sql, params);
+  execute(SAVE_REPLY_SQL, params);
 }
 
 /**
@@ -124,6 +166,56 @@ export function getRepliesForThread(threadId: string): Reply[] {
   );
 
   return rows.map(mapRowToReply);
+}
+
+/**
+ * How many ids one `IN (…)` statement binds. Same bound and same reason as
+ * `threadRepository.ID_CHUNK_SIZE` (`SQLITE_MAX_VARIABLE_NUMBER` is 999 on the
+ * older builds this app has shipped against).
+ */
+const ID_CHUNK_SIZE = 200;
+
+/**
+ * Of the given thread ids, those that hold at least one reply which is NOT
+ * `'synced'` (#923 PR B2, predicate P9).
+ *
+ * One set query per chunk rather than a read per thread, and ids only — the
+ * bodies are plaintext and never leave the DB for this question.
+ *
+ * ANY hit SHIELDS the thread from the prune. An unsynced reply is content the
+ * member wrote that the server has never acknowledged: it cannot be re-created
+ * from anywhere, it can never send (the thread is gone server-side, which is
+ * the hypothesis under test), and keeping a stale local row is the recoverable
+ * direction while deleting an unsent reply is not.
+ *
+ * `!= 'synced'` rather than an enumeration of the pending states, so a sync
+ * status added later shields by default instead of needing to be remembered
+ * here. The one shape this predicate cannot see is a NULL (SQL's `!=` is never
+ * true against one) — which is why it is sound: the column is
+ * `TEXT NOT NULL DEFAULT 'synced'` (migration 004), so a NULL cannot exist in
+ * it, and the thread's own `sync_status` is checked separately by P3.
+ *
+ * Returns empty array if database is not initialized.
+ */
+export function getThreadIdsWithUnsyncedReplies(ids: readonly string[]): string[] {
+  if (!isDatabaseInitialized()) return [];
+
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+
+  const out = new Set<string>();
+  for (let i = 0; i < unique.length; i += ID_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = queryMany<{ thread_id: string }>(
+      `SELECT DISTINCT thread_id FROM orbital_replies
+        WHERE thread_id IN (${placeholders}) AND sync_status != 'synced'`,
+      chunk,
+    );
+    for (const row of rows) out.add(row.thread_id);
+  }
+
+  return [...out];
 }
 
 // ============================================================

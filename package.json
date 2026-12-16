@@ -72,10 +72,10 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.17",
+    "@babel/core": "^7.29.19",
     "@babel/plugin-transform-dynamic-import": "^7.29.17",
     "@babel/preset-env": "^7.29.17",
-    "@babel/runtime": "^7.29.17",
+    "@babel/runtime": "^7.29.19",
     "@react-native-community/cli": "20.0.2",
     "@react-native-community/cli-platform-android": "20.0.2",
     "@react-native-community/cli-platform-ios": "20.0.2",

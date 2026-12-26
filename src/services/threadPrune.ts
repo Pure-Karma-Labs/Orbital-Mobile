@@ -408,8 +408,12 @@ export interface PruneRunReport {
   confirmed404: number;
   /**
    * 200s on a candidate — an INFERENCE FALSE POSITIVE, i.e. a thread the
-   * conjunction would have destroyed. The number the flip to `on` turns on,
-   * read against `coverageDistinctIds`.
+   * conjunction would have destroyed. The number the flip to `on` turns on.
+   *
+   * NOT a rate over `coverageDistinctIds`: this field is per PASS, while that
+   * one is cumulative across every launch since the last wipe (#1042). The
+   * controlled denominator is the SUM of `confirmed404 + rejected200 +
+   * otherOutcomes` over the passes whose `positiveControl` is `'pass'` (#1043).
    */
   rejected200: number;
   /** Kept outcomes: 403, 5xx, a malformed body, anything unrecognised. */
@@ -419,7 +423,30 @@ export interface PruneRunReport {
   /** A per-pass or per-session request cap stopped the loop. */
   capped: boolean;
   positiveControl: 'skipped' | 'pass' | 'fail';
-  /** Distinct ids this install has checked SINCE THE LAST `clearQuarantine`. */
+  /**
+   * EVERY candidate was inside the 6 h recheck cooldown, so the pass returned
+   * before its own positive control and issued NO request at all.
+   *
+   * Neither a count nor an id: it is read only by {@link emitPassTelemetry}'s
+   * dry-run budget guard and is never emitted. It exists because the cooldown
+   * now survives a launch (#1042), which makes "nothing to ask about" the
+   * steady state for an orbit that was sampled recently — and a pass that
+   * measured nothing must not spend one of the three per-session dry-run
+   * reports that the informative passes need.
+   *
+   * It is deliberately NOT inferred from the counters: a pass with no positive
+   * control id, and a pass the session cap stopped at its control, also report
+   * `'skipped'` with every counter at zero, and both of those ARE worth a
+   * sample (a pass with `candidates > 0` and `positiveControl: 'skipped'` is a
+   * skipped pass, not a clean one).
+   */
+  allInsideCooldown: boolean;
+  /**
+   * Distinct ids this install has checked SINCE THE LAST `clearQuarantine` —
+   * i.e. since the last wipe, key recovery or orbit dissolve, NOT since the
+   * last launch (#1042). An upper bound on controlled coverage, never a
+   * controlled sample size: see `getQuarantineCheckedCount`'s docstring.
+   */
   coverageDistinctIds: number;
   /** Cached ids in this orbit, as the coverage denominator. */
   coverageCachedIds: number;
@@ -448,6 +475,7 @@ function emptyReport(ctx: PruneRunContext): PruneRunReport {
     errors: 0,
     capped: false,
     positiveControl: 'skipped',
+    allInsideCooldown: false,
     coverageDistinctIds: 0,
     coverageCachedIds: 0,
     retention: 'keep',
@@ -624,8 +652,13 @@ async function confirmAndPrune(
   report.coverageDistinctIds = getQuarantineCheckedCount();
   // Everything is inside its cooldown: the pass does nothing at all, the
   // hard-delete stage included. Deliberate — a stage that ran without its own
-  // fresh 404 would be deleting on history alone.
-  if (ordered.length === 0) return;
+  // fresh 404 would be deleting on history alone. Recorded on the report so the
+  // dry-run telemetry budget is not spent on a pass that asked nothing; since
+  // #1042 the cooldown survives a launch, so this is the common case.
+  if (ordered.length === 0) {
+    report.allInsideCooldown = true;
+    return;
+  }
 
   // --- The positive control, once per pass, before any 404 is trusted. ---
   if (ctx.positiveControlId === null) return;
@@ -866,6 +899,15 @@ function emitPassTelemetry(report: PruneRunReport): void {
   }
 
   // dry-run. Budgeted, because the whole point is a few samples per session.
+  //
+  // A pass that issued NO REQUEST does not spend the budget. With the cooldown
+  // surviving launches (#1042), a pass whose candidates are all inside the 6 h
+  // window is the steady state, and three of them early in a session would
+  // crowd out the passes that actually measured something — the opposite of
+  // what the dry-run exists for. Capped passes and passes with no positive
+  // control id still report: both are anomalies worth a sample. See
+  // `allInsideCooldown` on why this is not inferred from the counters.
+  if (report.allInsideCooldown) return;
   if (dryRunReportsSent >= 3) return;
   dryRunReportsSent += 1;
   Sentry.captureMessage('thread prune dry-run', {
@@ -879,8 +921,13 @@ function emitPassTelemetry(report: PruneRunReport): void {
       errors: report.errors,
       capped: report.capped,
       positiveControl: report.positiveControl,
-      // Coverage SINCE THE LAST `clearQuarantine`, not per install: bootstrap
-      // clears the table whenever the mode is not `on`.
+      // CUMULATIVE across launches since the last wipe, key recovery or orbit
+      // dissolve — bootstrap's `dry-run` reversal keeps these rows (#1042) —
+      // while `confirmed404` / `rejected200` / `errors` above are per PASS. So
+      // their ratio is NOT a false-positive rate, and `last_outcome` cannot
+      // stand in as a cumulative count either: a later check overwrites it.
+      // Controlled coverage is summed over the `positiveControl: 'pass'`
+      // reports (#1043); this number is only ever an upper bound on it.
       coverageDistinctIds: report.coverageDistinctIds,
       coverageCachedIds: report.coverageCachedIds,
       retention: report.retention,

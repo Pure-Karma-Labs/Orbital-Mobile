@@ -181,6 +181,7 @@ function emptyReport(): PruneRunReport {
     errors: 0,
     capped: false,
     positiveControl: 'skipped',
+    allInsideCooldown: false,
     coverageDistinctIds: 0,
     coverageCachedIds: 0,
     retention: 'keep',

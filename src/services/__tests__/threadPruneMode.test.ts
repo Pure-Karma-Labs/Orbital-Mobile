@@ -303,6 +303,82 @@ describe('§7d — the mode gate', () => {
       expect(report.coverageDistinctIds).toBe(2);
       expect(report.coverageCachedIds).toBe(400);
     });
+
+    // The three-per-session report budget, and what may spend it (#1042). Since
+    // the cooldown now survives a launch, "every candidate is inside its 6 h
+    // window" is the steady state for a recently sampled orbit — and three such
+    // passes early in a session used to crowd out every informative one.
+    describe('the report budget', () => {
+      /** The `extra` payload of one `captureMessage` call. */
+      function extraOf(call: unknown[]): Record<string, unknown> {
+        return (call[1] as { extra: Record<string, unknown> }).extra;
+      }
+
+      it('a pass that asked nothing spends no report', async () => {
+        const captured = await inMode({}, async ({ engine, sentry, errors }) => {
+          armAbsent(errors);
+          mockQuarantine.seedChecked({
+            threadId: 'fresh',
+            conversationId: CONVERSATION,
+            lastCheckedAtMs: NOW - HOUR_MS,
+          });
+
+          // Three passes whose only candidate is inside the cooldown: each one
+          // returns before its own positive control, so not even the control
+          // request is spent.
+          for (let i = 0; i < 3; i += 1) {
+            await engine.runConfirmAndPrune(['fresh'], makeCtx());
+          }
+          expect(mockGetThread).not.toHaveBeenCalled();
+          expect(sentry.captureMessage).not.toHaveBeenCalled();
+
+          // ...so the budget is intact for the pass that did measure something.
+          await engine.runConfirmAndPrune(['asked'], makeCtx());
+          return sentry.captureMessage.mock.calls;
+        });
+
+        expect(captured).toHaveLength(1);
+        expect(extraOf(captured[0])).toMatchObject({
+          candidates: 1,
+          confirmed404: 1,
+          positiveControl: 'pass',
+        });
+      });
+
+      it('a capped pass still spends a report', async () => {
+        const captured = await inMode({}, async ({ engine, sentry, errors }) => {
+          armAbsent(errors);
+          // 20 never-checked ids against a 15-request dry-run cap: the pass
+          // asked, and the fact that it ran out of budget is itself the signal.
+          const ids = Array.from({ length: 20 }, (_, i) => `t-${i}`);
+          await engine.runConfirmAndPrune(ids, makeCtx());
+          return sentry.captureMessage.mock.calls;
+        });
+
+        expect(captured).toHaveLength(1);
+        expect(extraOf(captured[0])).toMatchObject({ capped: true, candidates: 20 });
+      });
+
+      it('a pass with no positive control id still spends a report', async () => {
+        const captured = await inMode({}, async ({ engine, sentry, errors }) => {
+          armAbsent(errors);
+          await engine.runConfirmAndPrune(['t1'], makeCtx({ positiveControlId: null }));
+          return sentry.captureMessage.mock.calls;
+        });
+
+        // It asked nothing either, but for a reason that has to stay visible: a
+        // pass with `candidates > 0` and `positiveControl: 'skipped'` is a
+        // SKIPPED pass, not a clean one (#1043). This is why the guard reads
+        // the cooldown flag rather than inferring "no request" from the
+        // counters, which are zero here too.
+        expect(captured).toHaveLength(1);
+        expect(extraOf(captured[0])).toMatchObject({
+          positiveControl: 'skipped',
+          candidates: 1,
+          capped: false,
+        });
+      });
+    });
   });
 
   describe('on', () => {

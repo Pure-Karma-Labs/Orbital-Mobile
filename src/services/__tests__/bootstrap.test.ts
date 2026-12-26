@@ -100,13 +100,18 @@ jest.mock('../groupKeyTelemetry', () => ({
     mockInstallGroupKeyFailureReporter(...args),
 }));
 
-// #923 PR B2: the quarantine clear bootstrap runs right after runMigrations.
-// The delegating factory is what makes the handle survive `jest.resetModules()`
-// (see the mode tests below): `withPruneMode` resets the registry, so the
-// module object is rebuilt, but it rebuilds around this same jest.fn.
+// #923 PR B2 / #1042: the quarantine reversal bootstrap runs right after
+// runMigrations — `clearQuarantine()` in `off`, `unhideAllQuarantined()` in
+// `dry-run`. Both are exposed, so "the other one was not called" is assertable.
+// The delegating factory is what makes the handles survive
+// `jest.resetModules()` (see the mode tests below): `withPruneMode` resets the
+// registry, so the module object is rebuilt, but it rebuilds around these same
+// jest.fns.
 const mockClearQuarantine = jest.fn();
+const mockUnhideAllQuarantined = jest.fn();
 jest.mock('../../database/repositories/threadQuarantineRepository', () => ({
   clearQuarantine: (...args: unknown[]) => mockClearQuarantine(...args),
+  unhideAllQuarantined: (...args: unknown[]) => mockUnhideAllQuarantined(...args),
 }));
 
 const mockClearAuth = jest.fn();
@@ -389,19 +394,22 @@ describe('bootstrap() idempotency (#914)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// #923 PR B2: the reversal. Whenever the mode is not `on`, every quarantine
-// row goes on the next launch — so a build that ships with the switch off, or
-// a flip back to `dry-run`, un-hides everything with no member action.
+// #923 PR B2 / #1042: the reversal. Whenever the mode is not `on`, NOTHING
+// stays hidden past a launch — so a build that ships with the switch off, or a
+// flip back to `dry-run`, un-hides everything with no member action. WHICH
+// reversal runs is the part #1042 changed, and it is the difference between
+// keeping and forgetting the cooldown and coverage bookkeeping, so both
+// branches are pinned here (the engine has no `PRUNE_MODE` read for this).
 // ---------------------------------------------------------------------------
 
-describe('bootstrap and the quarantine (#923 PR B2)', () => {
+describe('bootstrap and the quarantine (#923 PR B2, #1042)', () => {
   afterEach(() => {
     setRecoveryInitiator(false);
     jest.restoreAllMocks();
     jest.clearAllMocks();
   });
 
-  it('bootstrap clears the quarantine when the mode is not on', async () => {
+  it('dry-run un-hides every row and keeps the bookkeeping', async () => {
     await withPruneMode({ rawMode: 'dry-run' }, async ({ PRUNE_MODE }) => {
       expect(PRUNE_MODE).toBe('dry-run');
       // REQUIRED inside the body: `withPruneMode` called `jest.resetModules()`,
@@ -414,14 +422,33 @@ describe('bootstrap and the quarantine (#923 PR B2)', () => {
       await freshBootstrap();
       await flushLazyImports();
 
-      // The whole table: no conversation argument.
-      expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
-      expect(mockClearQuarantine).toHaveBeenCalledWith();
+      // The whole table: no conversation argument, and no DELETE — clearing
+      // here is what wiped the 6 h cooldown and the coverage count on every
+      // cold launch (#1042), since a release build always resolves to dry-run.
+      expect(mockUnhideAllQuarantined).toHaveBeenCalledTimes(1);
+      expect(mockUnhideAllQuarantined).toHaveBeenCalledWith();
+      expect(mockClearQuarantine).not.toHaveBeenCalled();
       // AFTER the migration that creates the table — and that is the only
       // ordering a read path could be racing.
-      expect(mockClearQuarantine.mock.invocationCallOrder[0]).toBeGreaterThan(
+      expect(mockUnhideAllQuarantined.mock.invocationCallOrder[0]).toBeGreaterThan(
         (runMigrations as jest.Mock).mock.invocationCallOrder[0],
       );
+    });
+  });
+
+  it('off still deletes every row — the kill switch forgets everything', async () => {
+    await withPruneMode({ rawMode: 'off' }, async ({ PRUNE_MODE }) => {
+      expect(PRUNE_MODE).toBe('off');
+      const { bootstrap: freshBootstrap } = require('../../bootstrap');
+
+      await freshBootstrap();
+      await flushLazyImports();
+
+      // No pass ever runs in `off`, so nothing would consume the bookkeeping an
+      // un-hide would preserve.
+      expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
+      expect(mockClearQuarantine).toHaveBeenCalledWith();
+      expect(mockUnhideAllQuarantined).not.toHaveBeenCalled();
     });
   });
 
@@ -435,6 +462,36 @@ describe('bootstrap and the quarantine (#923 PR B2)', () => {
 
       // The switch is live: the hides this build made must survive a launch.
       expect(mockClearQuarantine).not.toHaveBeenCalled();
+      expect(mockUnhideAllQuarantined).not.toHaveBeenCalled();
     });
+  });
+
+  it('a throwing reversal does not fail the launch', async () => {
+    // Either function throwing must resolve, not reject: a launch that rejects
+    // here lands the member on the login screen over bookkeeping.
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockUnhideAllQuarantined.mockImplementationOnce(() => {
+        throw new Error('disk I/O error');
+      });
+      await withPruneMode({ rawMode: 'dry-run' }, async () => {
+        const { bootstrap: freshBootstrap } = require('../../bootstrap');
+        await expect(freshBootstrap()).resolves.toBeUndefined();
+        await flushLazyImports();
+        expect(mockUnhideAllQuarantined).toHaveBeenCalledTimes(1);
+      });
+
+      mockClearQuarantine.mockImplementationOnce(() => {
+        throw new Error('disk I/O error');
+      });
+      await withPruneMode({ rawMode: 'off' }, async () => {
+        const { bootstrap: freshBootstrap } = require('../../bootstrap');
+        await expect(freshBootstrap()).resolves.toBeUndefined();
+        await flushLazyImports();
+        expect(mockClearQuarantine).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -18,10 +18,8 @@
  * query"). That is asserted by counting the adapter `jest.fn()`'s calls.
  */
 
-import { DatabaseSync } from 'node:sqlite';
 import { closeDatabase } from '../../connection';
-import { makeDb } from '../../testUtils/dbMockHelpers';
-import { SQL as SQL_012 } from '../../migrations/012_thread_prune_quarantine';
+import { closeQuarantineDbs, openQuarantineDb } from '../../testUtils/quarantineDbHarness';
 import {
   clearQuarantine,
   deleteQuarantineRows,
@@ -32,81 +30,23 @@ import {
   quarantineThread,
   recordThreadCheck,
   resetQuarantineCacheForTesting,
+  unhideAllQuarantined,
   unquarantineThreads,
 } from '../../repositories/threadQuarantineRepository';
 
 import type { QuarantineOutcome } from '../../repositories/threadQuarantineRepository';
-import type { Scalar } from '@op-engineering/op-sqlite';
+import type { QuarantineDb } from '../../testUtils/quarantineDbHarness';
 
 jest.mock('@op-engineering/op-sqlite', () => ({ open: jest.fn() }));
 
 // ============================================================
-// The harness
+// Reading the rows back
+//
+// The harness itself (a real `node:sqlite` database with migration 012's own
+// `SQL` applied, served through the op-sqlite mock) lives in
+// `src/database/testUtils/quarantineDbHarness.ts`, because the cross-launch
+// suite drives the same real repository.
 // ============================================================
-
-/** What op-sqlite's `executeSync` returns, as `queryHelpers` reads it. */
-interface SyncResult {
-  rows: Record<string, Scalar>[];
-  rowsAffected: number;
-}
-
-type Bindable = null | number | bigint | string | Uint8Array;
-
-/** Statements `node:sqlite` will not prepare, or that return nothing. */
-const DIRECT_EXEC = /^(BEGIN|COMMIT|ROLLBACK|PRAGMA)/i;
-
-/** Statements whose answer is rows rather than a change count. */
-const READ = /^(SELECT|WITH|EXPLAIN)/i;
-
-function bindables(params?: unknown[]): Bindable[] {
-  return (params ?? []).map((p) => (p === undefined ? null : (p as Bindable)));
-}
-
-function runSql(sqlite: DatabaseSync, sql: string, params?: unknown[]): SyncResult {
-  const text = sql.trim();
-  if (DIRECT_EXEC.test(text)) {
-    sqlite.exec(text);
-    return { rows: [], rowsAffected: 0 };
-  }
-  const statement = sqlite.prepare(text);
-  if (READ.test(text)) {
-    return {
-      rows: statement.all(...bindables(params)) as unknown as Record<string, Scalar>[],
-      rowsAffected: 0,
-    };
-  }
-  const result = statement.run(...bindables(params));
-  // `changes` is a BigInt on some node:sqlite builds; op-sqlite hands callers a
-  // number, and `execute()` compares it as one.
-  return { rows: [], rowsAffected: Number(result.changes) };
-}
-
-interface QuarantineDb {
-  /** The underlying database, for seeding and for reading raw rows back. */
-  readonly sqlite: DatabaseSync;
-  /** Every statement the repository issued, in order. */
-  readonly executeSync: jest.Mock;
-}
-
-/** Every DatabaseSync this file opened, closed in `afterEach`. */
-const openedDbs: DatabaseSync[] = [];
-
-/**
- * An in-memory database with migration 012 applied, wired into the op-sqlite
- * mock through `makeDb` so `src/database/connection` serves it.
- *
- * `migrated: false` stages the pre-012 device: the table simply is not there,
- * which is the only way to exercise the fail-open read for real.
- */
-function openQuarantineDb(options: { migrated?: boolean } = {}): QuarantineDb {
-  const sqlite = new DatabaseSync(':memory:');
-  openedDbs.push(sqlite);
-  if (options.migrated !== false) sqlite.exec(SQL_012);
-
-  const executeSync = jest.fn((sql: string, params?: unknown[]) => runSql(sqlite, sql, params));
-  makeDb(executeSync);
-  return { sqlite, executeSync };
-}
 
 /** One row exactly as it sits on disk — the only hand-written SQL here. */
 interface RawRow {
@@ -162,8 +102,7 @@ describe('threadQuarantineRepository', () => {
 
   afterEach(() => {
     closeDatabase();
-    for (const sqlite of openedDbs) sqlite.close();
-    openedDbs.length = 0;
+    closeQuarantineDbs();
     jest.clearAllMocks();
   });
 
@@ -444,6 +383,163 @@ describe('threadQuarantineRepository', () => {
     });
   });
 
+  // The `dry-run` launch reversal (#1042). Its whole reason to exist is what it
+  // does NOT touch: bootstrap used to run `clearQuarantine()` on every launch,
+  // which also forgot the 6 h cooldown and the coverage count.
+  describe('unhideAllQuarantined', () => {
+    /** Two hidden rows (one twice-confirmed) and two bookkeeping rows. */
+    function seedMixedTable(db: QuarantineDb): void {
+      seedHiddenRow(db, 'hidden-1', 'c1', NOW - 2 * DAY_MS);
+      seedHiddenRow(db, 'hidden-2', 'c2', NOW - 3 * DAY_MS);
+      db.sqlite
+        .prepare('UPDATE thread_prune_quarantine SET confirmations = 2 WHERE thread_id = ?')
+        .run('hidden-2');
+      recordThreadCheck({ threadId: 'book-1', conversationId: 'c1', outcome: '200', nowMs: NOW });
+      recordThreadCheck({ threadId: 'book-2', conversationId: 'c2', outcome: 'other', nowMs: NOW });
+    }
+
+    it('clears the hide state of every row and keeps all the bookkeeping', () => {
+      const db = openQuarantineDb();
+      seedMixedTable(db);
+      expect(getQuarantinedIdSet().size).toBe(2);
+      const before = db.sqlite
+        .prepare('SELECT * FROM thread_prune_quarantine ORDER BY thread_id')
+        .all() as unknown as RawRow[];
+
+      unhideAllQuarantined();
+
+      const after = db.sqlite
+        .prepare('SELECT * FROM thread_prune_quarantine ORDER BY thread_id')
+        .all() as unknown as RawRow[];
+      // The hide state — and ONLY the hide state — is gone.
+      expect(after.map((r) => r.first_404_at_ms)).toEqual([null, null, null, null]);
+      expect(after.map((r) => r.confirmations)).toEqual([0, 0, 0, 0]);
+      expect(after.map((r) => r.thread_id)).toEqual(before.map((r) => r.thread_id));
+      expect(after.map((r) => r.conversation_id)).toEqual(before.map((r) => r.conversation_id));
+      // The cooldown and the ordering material survive: this is the bug #1042
+      // is about.
+      expect(after.map((r) => r.last_checked_at_ms)).toEqual(
+        before.map((r) => r.last_checked_at_ms),
+      );
+      expect(after.map((r) => r.last_outcome)).toEqual(before.map((r) => r.last_outcome));
+      // No row is deleted, so the coverage count is untouched.
+      expect(rawCount(db)).toBe(4);
+      expect(getQuarantineCheckedCount()).toBe(4);
+      // Nothing is hidden and nothing can be due any more.
+      expect(getQuarantinedIdSet().size).toBe(0);
+      expect(getDueForHardDelete({ now: NOW, sessionStartedAt: NOW, minAgeMs: DAY_MS })).toEqual(
+        [],
+      );
+      // And every id is still a known id to the confirmation stage.
+      expect(
+        [...getQuarantineFactsForIds(['hidden-1', 'hidden-2', 'book-1', 'book-2']).keys()].sort(),
+      ).toEqual(['book-1', 'book-2', 'hidden-1', 'hidden-2']);
+    });
+
+    it('resets a stray confirmations count on a row that is not hidden', () => {
+      // The `OR confirmations <> 0` half of the WHERE. A row like this cannot be
+      // written by this module today — `unquarantineThreads` clears both
+      // columns together — but the invariant the hide state depends on is
+      // "`first_404_at_ms` NULL implies `confirmations` 0", and this function is
+      // what re-establishes it.
+      const db = openQuarantineDb();
+      db.sqlite
+        .prepare(
+          `INSERT INTO thread_prune_quarantine
+             (thread_id, conversation_id, first_404_at_ms, last_checked_at_ms, last_outcome, confirmations)
+           VALUES ('stray', 'c1', NULL, ?, '404', 3)`,
+        )
+        .run(NOW);
+
+      unhideAllQuarantined();
+
+      expect(rawRow(db, 'stray')?.confirmations).toBe(0);
+      expect(rawRow(db, 'stray')?.first_404_at_ms).toBeNull();
+      expect(rawRow(db, 'stray')?.last_checked_at_ms).toBe(NOW);
+    });
+
+    it('touches no row at all when nothing is hidden', () => {
+      const db = openQuarantineDb();
+      recordThreadCheck({ threadId: 'book', conversationId: 'c1', outcome: '200', nowMs: NOW });
+      const before = rawRow(db, 'book');
+      db.executeSync.mockClear();
+
+      unhideAllQuarantined();
+
+      // The restricted WHERE is what keeps every launch from rewriting the
+      // whole table: the statement runs, and it affects zero rows.
+      const updates = db.executeSync.mock.calls.filter((c) => String(c[0]).includes('UPDATE'));
+      expect(updates).toHaveLength(1);
+      expect(db.executeSync.mock.results[0].value).toMatchObject({ rowsAffected: 0 });
+      expect(rawRow(db, 'book')).toEqual(before);
+    });
+
+    it('empties a Set that was already loaded, and the reload agrees', () => {
+      const db = openQuarantineDb();
+      seedHiddenRow(db, 't1', 'c1', NOW);
+      expect(getQuarantinedIdSet().has('t1')).toBe(true);
+
+      unhideAllQuarantined();
+
+      expect(getQuarantinedIdSet().size).toBe(0);
+      // Not just the in-memory Set: a reload from the table says the same.
+      resetQuarantineCacheForTesting();
+      expect(getQuarantinedIdSet().size).toBe(0);
+    });
+
+    it('is inert without a database and does not latch the empty Set', () => {
+      expect(() => unhideAllQuarantined()).not.toThrow();
+      expect(getQuarantinedIdSet().size).toBe(0);
+
+      // Seeded raw, so only a real post-bootstrap SELECT can find it: the
+      // uninitialised-DB path must invalidate the cache, never assign an empty
+      // Set that would out-live bootstrap.
+      const db = openQuarantineDb();
+      seedHiddenRow(db, 't1', 'c1', NOW);
+
+      expect([...getQuarantinedIdSet()]).toEqual(['t1']);
+    });
+
+    it('fails OPEN on a write error: nothing hidden this session, the row kept', () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const db = openQuarantineDb();
+        seedHiddenRow(db, 't1', 'c1', NOW);
+        expect(getQuarantinedIdSet().has('t1')).toBe(true);
+        db.executeSync.mockImplementationOnce(() => {
+          throw new Error('disk I/O error');
+        });
+
+        expect(() => unhideAllQuarantined()).not.toThrow();
+
+        // The row is untouched on disk — the next launch retries.
+        expect(rawRow(db, 't1')?.first_404_at_ms).toBe(NOW);
+        // But nothing is hidden for the rest of THIS session, and the forced
+        // Set is not re-queried (a reload would bring the hidden row back).
+        db.executeSync.mockClear();
+        expect(getQuarantinedIdSet().size).toBe(0);
+        expect(db.executeSync).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('lets a later quarantine start its count from one', () => {
+      const db = openQuarantineDb();
+      seedHiddenRow(db, 't1', 'c1', NOW - 5 * DAY_MS);
+
+      unhideAllQuarantined();
+      expect(quarantineThread({ threadId: 't1', conversationId: 'c1', nowMs: NOW })).toBe(true);
+
+      // `confirmations = 0` in the UPDATE is what makes this 1 rather than 2:
+      // a preserved row must behave exactly like a row that was never hidden,
+      // or §7c's "a second explicit 404" would be satisfied by one.
+      const row = rawRow(db, 't1');
+      expect(row?.confirmations).toBe(1);
+      expect(row?.first_404_at_ms).toBe(NOW);
+    });
+  });
+
   describe('clearQuarantine', () => {
     it('with no argument empties the table and the Set', () => {
       const db = openQuarantineDb();
@@ -584,6 +680,7 @@ describe('threadQuarantineRepository', () => {
       ).not.toThrow();
       expect(() => clearQuarantine()).not.toThrow();
       expect(() => clearQuarantine('c1')).not.toThrow();
+      expect(() => unhideAllQuarantined()).not.toThrow();
       expect(
         getDueForHardDelete({ now: NOW, sessionStartedAt: NOW - DAY_MS, minAgeMs: DAY_MS }),
       ).toEqual([]);

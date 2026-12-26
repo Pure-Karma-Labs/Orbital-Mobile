@@ -18,8 +18,14 @@ export const VERSION = 12;
 // media files). Destruction needs a LATER app session, ≥ 24 h and a SECOND
 // explicit 404 from `GET /api/threads/:threadId`. This table is where that
 // proof lives, so a crash or a relaunch cannot lose it — and so the whole
-// feature can be disabled or reversed with `DELETE FROM
-// thread_prune_quarantine`, which touches no content.
+// feature can be disabled or reversed by writing to this table alone, which
+// touches no content. There are two reversals, neither of them destructive:
+// `UPDATE … SET first_404_at_ms = NULL, confirmations = 0`
+// (`unhideAllQuarantined`), which bootstrap runs on every `dry-run` launch and
+// which keeps the cooldown and coverage bookkeeping (#1042), and `DELETE FROM
+// thread_prune_quarantine` (`clearQuarantine`), the kill switch, which bootstrap
+// runs only when the mode is `off` and which a local wipe, a key recovery and an
+// orbit dissolve also run.
 //
 // ---------------------------------------------------------------------------
 // ONE TABLE, TWO KINDS OF ROW
@@ -48,8 +54,9 @@ export const VERSION = 12;
 //        statement that exists to avoid carve-outs.
 //  (ii)  A server page rewriting a thread row must never silently un-hide or
 //        re-hide it. A separate table makes that a deliberate call.
-//  (iii) `DELETE FROM thread_prune_quarantine` disables and reverses the whole
-//        feature without touching a byte of content.
+//  (iii) One UPDATE over this table un-hides everything, and `DELETE FROM
+//        thread_prune_quarantine` disables the whole feature — either reversal
+//        without touching a byte of content.
 //  (iv)  The lifecycles differ: thread rows are server-owned and rewritten
 //        constantly; these rows are client-only session evidence.
 //
@@ -63,7 +70,10 @@ export const VERSION = 12;
 //                     pass, which deletes the thread row first and clears this
 //                     row afterwards. An orphan here is inert (it hides a row
 //                     that no longer exists) and is cleared by
-//                     `clearQuarantine`.
+//                     `deleteQuarantineRows` after that pass, or by the next
+//                     `clearQuarantine` — a wipe, a key recovery, an orbit
+//                     dissolve or an `off` launch, no longer every launch
+//                     (#1042; orphan hygiene is #1044).
 //  conversation_id    TEXT NOT NULL, indexed. The dissolved-orbit reconcile and
 //                     the per-orbit pass both read by it, and it must be
 //                     readable WITHOUT joining a thread row that may be gone.

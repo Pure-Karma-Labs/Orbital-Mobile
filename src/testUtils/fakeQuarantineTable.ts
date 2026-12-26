@@ -62,6 +62,8 @@ export interface FakeQuarantineTable {
   getQuarantineFactsForIds: jest.Mock;
   getDueForHardDelete: jest.Mock;
   unquarantineThreads: jest.Mock;
+  /** The `dry-run` launch reversal: un-hides every row, keeps bookkeeping. */
+  unhideAllQuarantined: jest.Mock;
   deleteQuarantineRows: jest.Mock;
   getQuarantineCheckedCount: jest.Mock;
   /** Set `false` to stage a table whose write cannot be persisted. */
@@ -182,6 +184,16 @@ export function createFakeQuarantineTable(): FakeQuarantineTable {
     return restored;
   });
 
+  // Every row, hidden or not: `first_404_at_ms` NULL and `confirmations` 0,
+  // with `last_checked_at_ms` / `last_outcome` / `conversation_id` untouched —
+  // the real statement's restricted WHERE is equivalent to rewriting them all.
+  const unhideAllQuarantined = jest.fn((): void => {
+    for (const row of rows.values()) {
+      row.first404AtMs = null;
+      row.confirmations = 0;
+    }
+  });
+
   const deleteQuarantineRows = jest.fn((ids: readonly string[]) => {
     for (const id of ids) rows.delete(id);
   });
@@ -220,6 +232,7 @@ export function createFakeQuarantineTable(): FakeQuarantineTable {
         getQuarantineFactsForIds,
         getDueForHardDelete,
         unquarantineThreads,
+        unhideAllQuarantined,
         deleteQuarantineRows,
         getQuarantineCheckedCount,
       ]) {
@@ -231,6 +244,7 @@ export function createFakeQuarantineTable(): FakeQuarantineTable {
     getQuarantineFactsForIds,
     getDueForHardDelete,
     unquarantineThreads,
+    unhideAllQuarantined,
     deleteQuarantineRows,
     getQuarantineCheckedCount,
   };

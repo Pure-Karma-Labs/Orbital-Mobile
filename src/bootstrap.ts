@@ -10,7 +10,10 @@ import { runMigrations } from './database/migrations';
 import { normalizeLegacyMediaPaths } from './database/migrations/normalizeMediaPaths';
 import { tokenManager } from './services/api/tokenManager';
 import { useAppStore } from './stores/useAppStore';
-import { clearQuarantine } from './database/repositories/threadQuarantineRepository';
+import {
+  clearQuarantine,
+  unhideAllQuarantined,
+} from './database/repositories/threadQuarantineRepository';
 import { PRUNE_MODE } from './config/pruneMode';
 import { initIdentityKeyCache } from './services/crypto/keyGenerationService';
 import { installGroupKeyFailureReporter } from './services/groupKeyTelemetry';
@@ -121,19 +124,28 @@ async function runBootstrap(): Promise<void> {
   // that creates the table and BEFORE any read path (the first hydrate, the
   // first search, the first list page) can load the exclusion Set.
   //
-  // Whenever the mode is not `on`, every quarantine row goes: so a build that
-  // ships with the switch off, or a flip back to `dry-run` after an `on`
-  // release, un-hides everything on the next launch with no member action. It
-  // touches no content, so running it when there is nothing to clear costs one
-  // DELETE over an empty table.
-  if (PRUNE_MODE !== 'on') {
-    try {
-      clearQuarantine();
-    } catch {
-      // The repository already fails open and invalidates its cache; a throw
-      // here must not turn a launch into the login screen.
-      if (__DEV__) console.warn('[bootstrap] clearQuarantine failed');
-    }
+  // Whenever the mode is not `on`, NOTHING STAYS HIDDEN past a launch — so a
+  // build that ships with the switch off, or a flip back to `dry-run` after an
+  // `on` release, un-hides everything with no member action. Which of the two
+  // reversals runs differs only in what BOOKKEEPING survives, and neither
+  // touches a byte of content:
+  //
+  //  - `off` (the kill switch) forgets everything, as it always has. No pass
+  //    ever runs in that mode, so nothing would consume the cooldown or the
+  //    coverage count it would otherwise keep.
+  //  - `dry-run` (what 1.7.8 ships) un-hides every row and KEEPS its
+  //    bookkeeping (#1042). Clearing it here was wiping the 6 h per-id cooldown
+  //    and the coverage count on every cold launch, so each launch re-checked
+  //    the same ids and the evidence for the later `on` decision never
+  //    accumulated.
+  try {
+    if (PRUNE_MODE === 'off') clearQuarantine();
+    else if (PRUNE_MODE !== 'on') unhideAllQuarantined();
+  } catch {
+    // Both repository functions already fail open on their own (one
+    // invalidates the exclusion cache, the other forces it empty); a throw
+    // here must not turn a launch into the login screen.
+    if (__DEV__) console.warn('[bootstrap] quarantine reversal failed');
   }
   // Idempotent JS normalization: convert legacy absolute media paths to relative form.
   // Must run after migrations (schema exists) but before any media reads.

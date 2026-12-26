@@ -25,10 +25,35 @@
  * suffix is that contract (no legacy-seconds row can exist in a table migration
  * 012 created, so nothing here goes through `toMillis`).
  *
- * EVERY READ FAILS OPEN, EVERY WRITE FAILS CLOSED. An unreadable or missing
- * table yields "nothing is hidden" and "nothing is due" — the recoverable
- * direction. A failed write reports failure, so a caller never hides a row
- * whose proof it could not persist.
+ * EVERY READ FAILS OPEN; EVERY WRITE THAT COULD HIDE FAILS CLOSED. An
+ * unreadable or missing table yields "nothing is hidden" and "nothing is due" —
+ * the recoverable direction. A failed {@link quarantineThread} reports failure,
+ * so a caller never hides a row whose proof it could not persist. The two
+ * writes that only UN-hide ({@link unquarantineThreads},
+ * {@link unhideAllQuarantined}) fail OPEN instead: nothing-hidden is the
+ * recoverable direction, so when their statement does not land they still
+ * report a session in which nothing of theirs stays hidden.
+ *
+ * FOUR WRITES REVERSE A HIDE — two axes, {specific ids, all rows} × {un-hide,
+ * delete the row}. The hide state is EXACTLY `first_404_at_ms` +
+ * `confirmations`; everything else in a row is bookkeeping (the cooldown, the
+ * coverage count, the orbit), so "un-hide" and "delete the row" differ in
+ * precisely that bookkeeping:
+ *
+ * |              | un-hide (keep bookkeeping)   | delete the row            |
+ * |--------------|------------------------------|---------------------------|
+ * | specific ids | {@link unquarantineThreads}  | {@link deleteQuarantineRows} |
+ * | all rows     | {@link unhideAllQuarantined} | {@link clearQuarantine}   |
+ *
+ *  - {@link unquarantineThreads} — use on a RESTORE SEAM: a served list page, a
+ *    200 from the confirmation stage, a successful `loadThread`, a WS event.
+ *  - {@link unhideAllQuarantined} — use at BOOTSTRAP in `dry-run`: the launch
+ *    reversal, which must not forget the cooldown or the coverage count that
+ *    make a dry-run pass sample new ids (#1042).
+ *  - {@link deleteQuarantineRows} — use after a HARD DELETE succeeded: the
+ *    thread is gone, so its evidence protects nothing.
+ *  - {@link clearQuarantine} — use as the KILL SWITCH: `off` at bootstrap,
+ *    `localWipe`, key recovery, and the dissolved-orbit reconcile (one orbit).
  */
 
 import { queryMany, execute } from '../queryHelpers';
@@ -346,6 +371,75 @@ export function unquarantineThreads(ids: readonly string[]): string[] {
   return target;
 }
 
+/**
+ * Un-hide EVERY row, keeping all of its bookkeeping — the `dry-run` launch
+ * reversal (#1042).
+ *
+ * Bootstrap's reversal used to be `clearQuarantine()`, which also deleted the
+ * `last_checked_at_ms` / `last_outcome` of every id the pass had ever checked.
+ * Release builds resolve to `dry-run`, so that ran on EVERY cold launch and
+ * reset the 6 h per-id cooldown and the coverage count — the two things that
+ * make successive visits sample NEW ids. This clears only the hide state, so
+ * the evidence 1.7.8's dry-run exists to collect accumulates across launches.
+ *
+ * `confirmations` goes back to 0 with `first_404_at_ms`, keeping the invariant
+ * "`first_404_at_ms` NULL implies `confirmations` 0" — so a later
+ * {@link quarantineThread} on a preserved row starts its count at 1, exactly as
+ * it would on a row that had never been hidden. See
+ * {@link unquarantineThreads} for why `last_outcome = '404'` on a NULL
+ * `first_404_at_ms` row is not a contradiction.
+ *
+ * The WHERE is RESTRICTED to the rows that actually carry hide state: it is
+ * equivalent to the unrestricted form (every other row already reads NULL/0)
+ * and it keeps the common case — a table of nothing but bookkeeping rows —
+ * from rewriting itself on every launch.
+ *
+ * FAILS OPEN, and more openly than the function it replaced: whether the
+ * statement lands or throws, the session Set ends up EMPTY, so nothing is
+ * hidden for the rest of this session and the next launch simply retries. (A
+ * failed `clearQuarantine()` invalidated the cache instead, which RELOADED the
+ * surviving hidden rows and left them hidden.) That is safe because the hide is
+ * only ever read through this Set or through {@link getDueForHardDelete}, which
+ * sits behind the `on` gate the caller of this function has already failed.
+ * There is deliberately no `clearQuarantine()` fallback on error: it would
+ * almost certainly fail for the same reason, and its own failure path would undo
+ * the forced-empty Set.
+ *
+ * Returns nothing on purpose — unlike {@link unquarantineThreads}, no caller
+ * re-lists what this restored. The rows were hidden by a build that is not
+ * running any more (bootstrap calls this before any read path has loaded the
+ * Set), so there is no store state to repair.
+ */
+export function unhideAllQuarantined(): void {
+  if (!isDatabaseInitialized()) {
+    // Not cached: the module rule is that an uninitialised DB never latches the
+    // Set, so the first real read after bootstrap still loads from the table.
+    invalidateCache();
+    return;
+  }
+
+  try {
+    execute(
+      `UPDATE thread_prune_quarantine
+          SET first_404_at_ms = NULL, confirmations = 0
+        WHERE first_404_at_ms IS NOT NULL OR confirmations <> 0`,
+    );
+  } catch (e) {
+    if (__DEV__) {
+      // __DEV__-only diagnostic, stripped from release builds; logs the error
+      // message only — no key material and no thread content.
+      // nosemgrep: github.semgrep-rules.no-console-in-crypto
+      console.warn(
+        '[threadQuarantine] launch un-hide failed — nothing hidden this session:',
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  // Forced empty on BOTH paths, which is the fail-open direction.
+  hiddenIds = new Set<string>();
+}
+
 // ============================================================
 // The confirmation stage's read
 // ============================================================
@@ -521,15 +615,20 @@ export function getDueForHardDelete(args: {
  * {@link clearQuarantine} — every row has a `last_checked_at_ms` by
  * construction, so `COUNT(*)` IS that number.
  *
- * It is the denominator the dry-run report needs: "zero false positives" means
- * nothing without the number of ids the claim was sampled over.
+ * Since #1042 the `dry-run` launch reversal is {@link unhideAllQuarantined},
+ * which keeps every row, so the epoch this counts over is now the install's:
+ * distinct ids checked since the last `localWipe` or key recovery, minus any
+ * orbit that has been dissolved (its reconcile clears that conversation).
  *
- * "Since the last clear" is not a quibble: bootstrap clears this table on every
- * launch while `PRUNE_MODE !== 'on'` is being considered for a flip, and a
- * `localWipe` or a key recovery clears it too — so a report must be read as
- * coverage accumulated within one install's current quarantine epoch, not for
- * the lifetime of the install. The field metric that matters (`rejected200`)
- * is per-pass anyway; this number bounds it.
+ * READ IT AS AN UPPER BOUND, NEVER AS A CONTROLLED SAMPLE SIZE. Three things
+ * inflate it, and the table carries no provenance column to narrow any of them:
+ * it is table-wide across every orbit, it counts the SCREEN's uncontrolled 404
+ * dismissals alongside the pass's controlled checks, and it keeps orphan rows
+ * for threads that have since been removed locally. All three bias it upward,
+ * i.e. toward "safe to flip", which is the direction that must not be trusted:
+ * controlled coverage is the SUM of `confirmed404 + rejected200 +
+ * otherOutcomes` over the dry-run reports whose `positiveControl` is `'pass'`,
+ * not this number (#1043).
  */
 export function getQuarantineCheckedCount(): number {
   if (!isDatabaseInitialized()) return 0;
@@ -557,7 +656,9 @@ export function getQuarantineCheckedCount(): number {
  * Chunked at {@link ID_CHUNK_SIZE}; best effort. A failed delete leaves a row
  * whose thread no longer exists: harmless (no read path can match it, and the
  * ids a pass considers all come from `orbital_threads`), and cleared by the
- * next {@link clearQuarantine}.
+ * next {@link clearQuarantine} — which since #1042 means a `localWipe`, a key
+ * recovery, an orbit dissolve or a build shipped with the mode `off`, NOT the
+ * next launch (#1044 tracks the orphan hygiene that follows from that).
  */
 export function deleteQuarantineRows(ids: readonly string[]): void {
   if (ids.length === 0) return;
@@ -587,12 +688,15 @@ export function deleteQuarantineRows(ids: readonly string[]): void {
 /**
  * Delete quarantine rows — the whole table, or one conversation's.
  *
- * This is the kill switch and the reversal: it touches no content, so running
- * it un-hides everything and forgets every proof. Its callers (a later brief)
- * are `localWipe`, key recovery, the dissolved-orbit reconcile for the orbit it
- * purges, and bootstrap whenever `PRUNE_MODE !== 'on'` — so shipping a build
- * with the switch off, or flipping it back, un-hides everything on the next
- * launch.
+ * THE KILL SWITCH: it touches no content, so running it un-hides everything and
+ * forgets every proof — the cooldown and the coverage count included. Its
+ * callers are `localWipe`, key recovery, the dissolved-orbit reconcile for the
+ * orbit it purges, and bootstrap when `PRUNE_MODE` is `off`.
+ *
+ * `off` keeps the DELETE because no pass ever runs in that mode, so nothing
+ * would ever consume the bookkeeping it would otherwise preserve. The `dry-run`
+ * launch reversal is {@link unhideAllQuarantined} instead (#1042): it un-hides
+ * just as completely while keeping the bookkeeping a dry-run pass depends on.
  */
 export function clearQuarantine(conversationId?: string): void {
   if (!isDatabaseInitialized()) {
